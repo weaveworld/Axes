@@ -1,0 +1,222 @@
+# Axes
+
+A C#/.NET Windows application for synchronizing local folders with generic WebDAV servers.
+The desktop application provides files on demand through the Windows Cloud Files API.
+The command-line application synchronizes fully downloaded ordinary files.
+No rclone, WinFsp or Visual Studio installation is required.
+
+## Included
+
+1. Multiple independent WebDAV connections, each with a separate local folder and its own synchronization state.
+2. Recursive, two-way file synchronization using PROPFIND, GET, PUT, MKCOL and DELETE.
+3. SQLite baselines and a persistent pending queue. Changed local files are staged before contacting the server.
+4. Conditional writes/deletes to detect remote changes, requiring the server to enforce preconditions atomically.
+5. Conflict copies, recovery files, restart reconciliation and retries on subsequent polling passes.
+6. File/folder exclusions, a single-pass command, continuous polling and a read-only status command.
+7. WPF settings and status window, independent server sessions, pause/resume, activity/errors and a notification-area icon.
+8. Password storage in Windows Credential Manager, separate from the settings file and synchronization database.
+9. Native Explorer placeholders, download on opening, folder/file pinning and freeing cached local space.
+
+## Build and test
+
+Install the .NET 10 SDK. `global.json` selects the installed 10.0.404 SDK and permits newer patches in that feature band.
+The initial Windows distribution target is `win-x64`; it is included in dependency locking for every project.
+The desktop targets Windows 10 build 19041 APIs. Use an NTFS local folder and a
+[Windows release supported by .NET 10](https://learn.microsoft.com/en-us/dotnet/core/install/windows).
+The SDK alone can build the application; Visual Studio is optional.
+
+```powershell
+dotnet restore Axes.slnx --locked-mode
+dotnet build Axes.slnx -c Release --no-restore
+dotnet test Axes.slnx -c Release --no-build
+```
+
+Tests run against an isolated loopback WebDAV server using real HTTP requests and temporary local folders.
+They cover two-way synchronization, offline/restart recovery, lost upload responses, partial downloads,
+concurrent edits, conditional-write races, exclusions, deletion ordering, path safety and the console host.
+They do not require access to your WebDAV accounts.
+
+## Desktop application
+
+```powershell
+dotnet run --project src/Axes.Desktop -c Release
+```
+
+1. Add a server, enter the direct WebDAV folder URL and choose its local NTFS folder. Each server needs its own
+   non-overlapping folder. Leave the username empty for anonymous access; password authentication requires HTTPS.
+2. Save the settings. Remote names appear in Explorer without downloading file contents. Opening a file downloads
+   its current version. Cached files remain available offline; online-only files require the server and running client.
+3. Use Explorer's **Always keep on this device** to pin files or folders, or **Free up space** to remove cached bytes
+   while keeping the names. The desktop window also offers these actions for individual files.
+   Unsynchronized local changes cannot be evicted.
+4. **Sync now** requests a pass immediately; **Pause** suspends polling after the current pass. Opening an online-only
+   file can still download it while polling is paused. Closing the window keeps the application in the notification area;
+   use **Exit** in the window or tray menu to stop it.
+5. Settings live in `%LOCALAPPDATA%\Axes\settings.json`. Passwords live in Windows Credential Manager under
+   `Axes/<credential-id>`; JSON stores only the reference. An empty password field keeps the saved password.
+   Replacement credentials are staged separately and the running connection changes only after settings are saved.
+   A failed save keeps the previous configuration, connection and password. Anonymous access removes the old password
+   after saving succeeds.
+   The optional `--settings <filename>` argument selects a separate desktop configuration file.
+6. Select a saved server and choose **Remove connection…** to stop its session, remove its Explorer entry,
+   delete its saved password and remove it from settings. Downloaded files and remote files are kept.
+   Online-only items disappear locally; reconnect the remote folder and local folder to list and open them again.
+   Previous synchronization state and staged transfers are retained under `.axes-sync/recovery/removed-connection-*`;
+   reconnecting starts with a fresh merge so placeholder removal cannot propagate as remote deletion.
+
+Cloud Files registrations persist across application exits so existing placeholders reconnect on the next launch.
+The application must be running to download an online-only file. Keep the published application folder in a stable
+location. There is no installer or automatic startup registration yet.
+
+## Configure and run the command-line application
+
+1. Copy `syncsettings.example.json` to `syncsettings.local.json` and edit the connection URLs and local folders.
+   Remove the second example connection if you only need one.
+2. Use a separate, non-overlapping local folder for each connection. Relative paths resolve beside the settings file.
+   The remote folder must already exist. Use its direct WebDAV URL; HTTP redirects are not followed.
+3. Set the password environment variables in the PowerShell session that starts the application. For example:
+
+   ```powershell
+   $credential = Get-Credential -UserName 'your-user'
+   $env:AXES_DAV_WORK_PASSWORD = $credential.GetNetworkCredential().Password
+   ```
+
+   Repeat for another connection using its configured variable name. Connection passwords are not stored in JSON or SQLite.
+   Set `username` to `null` and omit the variable for anonymous access. Basic authentication requires HTTPS,
+   except on loopback addresses used for local development.
+4. Run one synchronization pass:
+
+   ```powershell
+   dotnet run --project src/Axes.Cli -- sync syncsettings.local.json
+   ```
+
+5. Or poll continuously, using the configured interval in seconds:
+
+   ```powershell
+   dotnet run --project src/Axes.Cli -- watch syncsettings.local.json
+   ```
+
+   Each connection runs independently. Press Ctrl+C to stop; pending work remains on disk.
+6. Inspect queued operations, retry counts and the last errors, including while `watch` is running:
+
+   ```powershell
+   dotnet run --project src/Axes.Cli -- status syncsettings.local.json
+   ```
+
+   `status` does not contact the server or require password variables. `sync` returns exit code 1 if any connection
+   or file fails, and 0 on success. A conflict that preserves both versions is considered successfully handled.
+
+## Synchronization rules
+
+1. The first pass merges existing local and remote files. Matching content is adopted without an upload.
+   Existing files absent from the other side are copied there; their absence is not treated as a deletion.
+2. After a successful baseline exists, a change on one side propagates to the other. Deletions propagate too.
+   Only tracked files can cause deletion; directory listings must complete successfully before reconciliation.
+3. When both sides edit a file differently, the remote version occupies the original path. The current local version
+   is copied beside it as `name (conflict <unique-id>).ext` and is uploaded on the next pass.
+4. An edit wins against a concurrent deletion: a local edit recreates a remotely deleted file, and a remote edit
+   restores a locally deleted file. A changed ETag between listing and mutation causes a retry instead of an overwrite.
+5. Remote changes that replace or remove ordinary local content retain the previous bytes in
+   `.axes-sync/recovery/<unique-id>/<original-relative-path>`. This also preserves data if the process stops between
+   filesystem changes and a database commit. Recovery files are not cleaned automatically. Clean, unpinned cloud
+   files can instead discard their old cache when updated; dirty files retain the normal conflict/recovery protection.
+6. New/updated transfers run before deletions. A failed transfer defers deletions for that connection until a later pass,
+   protecting the old copy when a rename's new copy cannot yet be transferred. Renames use copy/delete, not MOVE.
+7. `excludedPaths` contains relative file paths or folder prefixes, with case-insensitive matching and `/` separators.
+   Excluding a folder leaves existing copies and baselines intact; it does not delete either side.
+   Pending operations under an excluded path are retained but are not executed while excluded.
+8. Each local root reserves `.axes-sync` for its database, lock, transfer snapshots and recovery files.
+   It is never synchronized. Do not edit or remove it while the client is running. A folder lock prevents two writers
+   using the same root; the database also rejects reassignment to a different remote URL or account.
+
+## Current boundaries
+
+1. The client polls both sides. Ordinary/dirty local files are hashed; unchanged Cloud Files placeholders use Windows'
+   in-sync state without downloading their contents. It does not yet use filesystem notifications,
+   RFC 6578 change tokens, parallel transfers within a connection or resumable/chunked transfers.
+2. Strong ETags are required to overwrite or delete remote files safely. Servers without them can be read and
+   accept new files, but unsafe updates/deletions remain pending with an error. Weak/missing ETags require full reads
+   to detect remote content changes. Servers must enforce HTTP preconditions atomically with the write or deletion;
+   client-side checks cannot prevent lost updates if a server permits simultaneous writers past the same precondition.
+3. This stage synchronizes file content and displays remote directories. Local empty-directory synchronization,
+   directory deletion, timestamp preservation, directory metadata, ACLs,
+   WebDAV locks, case-only renames and alternative authentication methods are outside this stage.
+4. Symbolic links/junctions, Windows-incompatible remote names, case-colliding remote paths and file/directory
+   type conflicts stop the affected pass instead of guessing how to map them.
+5. Transfer snapshots and recovery copies need local disk space. There is no automatic cache quota or recovery cleanup.
+   Retry occurs on the next polling pass; an interrupted file transfer restarts from the beginning. Hydration stages
+   a whole remote file before transferring its bytes to Windows; downloads are not streamed directly from the server.
+6. A remote change between polling and opening can fail that open. The desktop requests a metadata refresh when
+   synchronization is active. If paused, use **Sync now** or **Resume**, then retry opening after synchronization
+   completes. This prevents returning bytes from a different remote version.
+
+## Development configuration
+
+Copy the repository-root `.env.example` to `.env` and set your development server URL, dedicated test folder,
+local folder, stable connection ID and polling interval. The parser accepts literal `KEY=VALUE` lines, optional
+single/double quotes around values, and full-line `#` comments. Relative local paths resolve from the repository root.
+The example contains placeholders only; `.env` and `.env.*` are gitignored, except `.env.example`.
+
+From the repository root:
+
+```powershell
+./dev.ps1 desktop
+./dev.ps1 webdav
+./dev.ps1 windows
+```
+
+`desktop` generates its separate settings JSON at `AXES_DEV_SETTINGS_FILE` and launches the app with `--settings`.
+Edit `.env` for persistent changes to this development connection; launching it again regenerates that JSON.
+Exit Axes before rerunning the desktop command after changing `.env`.
+The normal desktop settings in `%LOCALAPPDATA%/Axes/settings.json` and Windows Credential Manager remain the
+stores for regular user connections. Development settings do not replace them.
+
+## Real server and Windows checks
+
+These are opt-in executable checks, separate from the loopback test suite. They create unique remote test folders
+and deliberately edit/delete files only inside those folders. They leave the folders and JSON reports for inspection.
+The live tools use anonymous access; run them against a development endpoint that permits it.
+Reports and logs include the configured server URL and local paths. Keep generated artifacts private or redact them
+before sharing; the `windows/artifacts` directory is gitignored.
+
+```powershell
+# Run from the repository root; the server and dedicated folder come from .env.
+./dev.ps1 webdav
+./dev.ps1 windows
+```
+
+1. WebDAV checks cover uploads/downloads, edits on both sides, stale conditional writes, conflicts, deletions,
+   offline restart, lost upload responses, nested Unicode names and exact binary content.
+   Reports are written to `windows/artifacts/webdav-checks/*.json`.
+2. Windows checks use the real Cloud Files driver and Windows Credential Manager. They verify metadata-only
+   placeholders, repeated polling without hydration, file/folder policies, ordinary file opening, dirty-file protection,
+   open-file sharing and retries, conflicts, renames, remote updates, deletion, reconnecting persisted placeholders,
+   cancellation of stalled downloads, pause/manual-sync behavior, swapped placeholders and edits/deletions during uploads.
+   Cleanup removes test registrations and credentials on normal completion and attempts it on failure.
+   Reports are written to `windows/artifacts/windows-checks/*.json`.
+
+## Projects
+
+1. `src/Axes.Sync`: WebDAV transport, SQLite state and reconciliation engine with an optional cloud-files backend.
+2. `src/Axes.Cli`: configuration, authentication, cancellation, polling and queue inspection.
+3. `src/Axes.Windows`: native Cloud Files provider, Windows credentials and background server sessions.
+4. `src/Axes.Desktop`: WPF settings/status window and notification-area host.
+5. `tests/Axes.Sync.Tests`: HTTP integration tests and a test-only WebDAV server.
+6. `tools/Axes.WebDavChecks` and `tools/Axes.WindowsChecks`: opt-in live integration checks.
+
+## Publish a Windows x64 build
+
+```powershell
+dotnet publish src/Axes.Desktop -c Release -r win-x64 --self-contained true -o artifacts/app
+dotnet publish src/Axes.Cli -c Release -r win-x64 --self-contained true -o artifacts/win-x64
+```
+
+The output includes the runtime. Copy your settings separately and launch:
+
+```powershell
+.\artifacts\app\Axes.exe
+.\artifacts\win-x64\Axes.Cli.exe watch .\syncsettings.local.json
+```
+
+Copy the whole published folder, including its DLLs. The runtime is included; the destination computer needs no SDK.
+Publishing does not register anything in Explorer. Saving/enabling a desktop connection registers its local folder.

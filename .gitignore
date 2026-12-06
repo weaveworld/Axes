@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+.vs/
+TestResults/
+artifacts/
+**/.axes-sync/
+syncsettings.local.json
+.env
+.env.*
+!.env.example

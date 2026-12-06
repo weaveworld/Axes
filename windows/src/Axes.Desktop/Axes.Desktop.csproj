@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>Axes</AssemblyName>
+    <ApplicationIcon>Assets/axes.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Axes.Windows/Axes.Windows.csproj" />
+    <Resource Include="Assets/axes.png" />
+    <Resource Include="Assets/axes.ico" />
+    <Resource Include="Assets/axes-tray.ico" />
+  </ItemGroup>
+</Project>

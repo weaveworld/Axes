@@ -1,0 +1,14 @@
+{
+  "tool": "Built-in image_gen",
+  "source": "axes-concept.png",
+  "assets": [
+    {
+      "id": "mark",
+      "prompt": "Use case: background-extraction.\nInput image: the approved Axes logo concept plate is the EDIT TARGET.\nExtract ONLY the LARGE colored Earth symbol at the top, including its slim tilted dashed polar axis, the entire curved dashed route, the small left lead-in and the right arrow. Preserve the exact approved blue ocean, soft green continents, thin slate outlines, recognizable tilted geography and all existing proportions. No redesign.\nRemove the white background completely, the candidate number \"01\", the \"Axes\" wordmark, and the small monochrome emblem at the bottom. Output one isolated large mark centered on a square genuinely transparent canvas, filling about 86% of its width with clear padding on every side. Preserve the near-white guide dashes over the globe and the pale-gray portions outside; keep all dashes and the arrow fully inside the canvas. No checkerboard, shadow, text or new elements. This PNG will be the Windows application icon and header logo."
+    },
+    {
+      "id": "tray",
+      "prompt": "Use case: background-extraction.\nInput image: the approved Axes logo concept plate is the EDIT TARGET.\nExtract ONLY the SMALL single-color slate-blue Earth emblem at the BOTTOM, with its repaired North American coastline, tilted polar axis, curved dashed route and rightward arrow. Preserve the selected silhouette and geography orientation. No redesign, no generic blobs or additional rings.\nRemove the entire white background and all white ocean/negative-space areas to actual transparency, as appropriate for a one-color Windows tray symbol. Retain the slate-blue continent fills, globe outline, route strokes and axis. Light cutouts in strokes and through the land should be transparent negative space. Keep the land shapes recognizable and the northern coastline clean.\nRemove all text, the candidate number and the large colored globe. Output just this one emblem centered on a square genuinely transparent canvas with about 7% padding. No checkerboard, shadow, gradients, colored ocean, mockup or other elements. This PNG is the source for a notification-area ICO."
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Axes.Cli/Axes.Cli.csproj" />
+    <Project Path="src/Axes.Desktop/Axes.Desktop.csproj" />
+    <Project Path="src/Axes.Sync/Axes.Sync.csproj" />
+    <Project Path="src/Axes.Windows/Axes.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Axes.Sync.Tests/Axes.Sync.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/Axes.WebDavChecks/Axes.WebDavChecks.csproj" />
+    <Project Path="tools/Axes.WindowsChecks/Axes.WindowsChecks.csproj" />
+  </Folder>
+</Solution>

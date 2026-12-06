@@ -1,0 +1,192 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Axes.Sync;
+
+if (args.Length != 1)
+{
+    Console.WriteLine("Usage: Axes.WebDavChecks <WebDAV server URL>");
+    return 2;
+}
+using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+http.Timeout = TimeSpan.FromSeconds(30);
+var id = "axes-test-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8];
+var endpoint = new Uri(new Uri(args[0].TrimEnd('/') + '/'), id + '/');
+var local = Path.GetFullPath(Path.Combine("artifacts", "webdav-checks", id));
+Directory.CreateDirectory(local);
+var checks = new List<string>();
+using (var request = new HttpRequestMessage(new HttpMethod("MKCOL"), endpoint))
+using (var response = await http.SendAsync(request))
+    response.EnsureSuccessStatusCode();
+Console.WriteLine($"Remote test folder: {endpoint}");
+Console.WriteLine($"Local test folder: {local}");
+var remote = new WebDavClient(http, endpoint);
+SyncEngine? engine = null;
+try
+{
+    engine = new SyncEngine(local, remote);
+    File.WriteAllText(Path.Combine(local, "local.txt"), "first local version");
+    var result = await engine.SyncOnceAsync();
+    if (result.Uploaded != 1 || await http.GetStringAsync(new Uri(endpoint, "local.txt")) != "first local version")
+        throw new Exception("Initial upload failed.");
+    checks.Add("upload");
+
+    using (var response = await http.PutAsync(new Uri(endpoint, "remote.txt"),
+        new StringContent("first remote version")))
+        response.EnsureSuccessStatusCode();
+    result = await engine.SyncOnceAsync();
+    if (result.Downloaded != 1 || File.ReadAllText(Path.Combine(local, "remote.txt")) != "first remote version")
+        throw new Exception("Initial download failed.");
+    checks.Add("download");
+
+    var originalTag = (await remote.ListAsync(new Regex("^$"), default))["local.txt"].ETag;
+    using (var request = new HttpRequestMessage(HttpMethod.Put, new Uri(endpoint, "local.txt")))
+    {
+        request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse("\"deliberately-stale\""));
+        request.Content = new StringContent("must never overwrite");
+        using var response = await http.SendAsync(request);
+        if (response.StatusCode != HttpStatusCode.PreconditionFailed)
+            throw new Exception($"The server ignored If-Match: HTTP {(int)response.StatusCode}.");
+    }
+    if (await http.GetStringAsync(new Uri(endpoint, "local.txt")) != "first local version")
+        throw new Exception("A rejected write changed the resource.");
+    checks.Add("stale conditional write rejected");
+
+    File.WriteAllText(Path.Combine(local, "local.txt"), "second local version");
+    result = await engine.SyncOnceAsync();
+    if (result.Uploaded != 1 || await http.GetStringAsync(new Uri(endpoint, "local.txt")) != "second local version")
+        throw new Exception("Local edit was not uploaded.");
+    var updatedTag = (await remote.ListAsync(new Regex("^$"), default))["local.txt"].ETag;
+    if (originalTag == updatedTag)
+        throw new Exception("The ETag did not change after a content update.");
+    checks.Add("local edit and ETag update");
+
+    using (var response = await http.PutAsync(new Uri(endpoint, "remote.txt"),
+        new StringContent("second remote version")))
+        response.EnsureSuccessStatusCode();
+    result = await engine.SyncOnceAsync();
+    if (result.Downloaded != 1 || File.ReadAllText(Path.Combine(local, "remote.txt")) != "second remote version")
+        throw new Exception("Remote edit was not downloaded.");
+    checks.Add("remote edit");
+
+    File.WriteAllText(Path.Combine(local, "local.txt"), "conflicting local edit");
+    using (var response = await http.PutAsync(new Uri(endpoint, "local.txt"),
+        new StringContent("conflicting remote edit")))
+        response.EnsureSuccessStatusCode();
+    result = await engine.SyncOnceAsync();
+    var conflict = Directory.GetFiles(local, "*conflict*").Single();
+    if (result.Conflicts != 1 || File.ReadAllText(conflict) != "conflicting local edit" ||
+        File.ReadAllText(Path.Combine(local, "local.txt")) != "conflicting remote edit")
+        throw new Exception("Conflict versions were not preserved.");
+    await engine.SyncOnceAsync();
+    if (await http.GetStringAsync(new Uri(endpoint, Uri.EscapeDataString(Path.GetFileName(conflict)))) !=
+        "conflicting local edit")
+        throw new Exception("Conflict copy was not uploaded.");
+    checks.Add("concurrent edits preserve both versions");
+
+    File.Delete(Path.Combine(local, "local.txt"));
+    result = await engine.SyncOnceAsync();
+    using (var response = await http.GetAsync(new Uri(endpoint, "local.txt")))
+        if (result.Deleted != 1 || response.StatusCode != HttpStatusCode.NotFound)
+            throw new Exception("Local deletion did not propagate.");
+    using (var response = await http.DeleteAsync(new Uri(endpoint, "remote.txt")))
+        response.EnsureSuccessStatusCode();
+    result = await engine.SyncOnceAsync();
+    if (result.Deleted != 1 || File.Exists(Path.Combine(local, "remote.txt")))
+        throw new Exception("Remote deletion did not propagate.");
+    checks.Add("deletion in both directions");
+
+    engine.Dispose();
+    engine = null;
+    File.WriteAllText(Path.Combine(local, "restart.txt"), "queued before restart");
+    using (var offline = new HttpClient(new OfflineHandler()))
+    using (var interrupted = new SyncEngine(local, new WebDavClient(offline, endpoint)))
+    {
+        try { await interrupted.SyncOnceAsync(); }
+        catch (HttpRequestException) { }
+        if (!interrupted.State.ReadPending().ContainsKey("restart.txt"))
+            throw new Exception("The interrupted upload was not persisted.");
+    }
+    engine = new SyncEngine(local, remote);
+    result = await engine.SyncOnceAsync();
+    if (result.Uploaded != 1 || engine.State.ReadPending().Count != 0 ||
+        await http.GetStringAsync(new Uri(endpoint, "restart.txt")) != "queued before restart")
+        throw new Exception("Restart recovery failed.");
+    checks.Add("persisted upload recovers after offline restart");
+
+    engine.Dispose();
+    engine = null;
+    File.WriteAllText(Path.Combine(local, "lost-response.txt"), "committed before response was lost");
+    using (var flaky = new HttpClient(new LostResponseHandler(new HttpClientHandler())))
+    using (var interrupted = new SyncEngine(local, new WebDavClient(flaky, endpoint)))
+        if ((await interrupted.SyncOnceAsync()).Failed != 1)
+            throw new Exception("Lost-response scenario did not retain the upload.");
+    engine = new SyncEngine(local, remote);
+    result = await engine.SyncOnceAsync();
+    if (result.Failed != 0 || result.Conflicts != 0 || engine.State.ReadPending().Count != 0)
+        throw new Exception("A committed upload did not reconcile after restart.");
+    checks.Add("lost upload response reconciles after restart");
+
+    Directory.CreateDirectory(Path.Combine(local, "Documents ő @"));
+    File.WriteAllBytes(Path.Combine(local, "Documents ő @", "binary.bin"), RandomNumberGenerator.GetBytes(100_003));
+    result = await engine.SyncOnceAsync();
+    var bytes = await http.GetByteArrayAsync(new Uri(endpoint,
+        Uri.EscapeDataString("Documents ő @") + "/binary.bin"));
+    if (result.Uploaded != 1 || !bytes.AsSpan().SequenceEqual(
+        File.ReadAllBytes(Path.Combine(local, "Documents ő @", "binary.bin"))))
+        throw new Exception("Nested binary round trip failed.");
+    checks.Add("nested Unicode names and exact binary content");
+
+    File.WriteAllText(Path.Combine(local, "welcome.txt"), "Axes live WebDAV test completed successfully.\r\n");
+    await engine.SyncOnceAsync();
+    var report = new
+    {
+        endpoint = endpoint.AbsoluteUri,
+        localFolder = local,
+        passed = checks,
+        completed = DateTimeOffset.UtcNow
+    };
+    File.WriteAllText(Path.Combine(Directory.GetParent(local)!.FullName, id + ".json"),
+        JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+    foreach (var check in checks)
+        Console.WriteLine("PASS: " + check);
+    return 0;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine(error);
+    if (engine is not null)
+        foreach (var pending in engine.State.ReadPending().Values)
+            Console.Error.WriteLine($"Pending {pending.Path}: {pending.Error}");
+    foreach (var check in checks)
+        Console.WriteLine("PASS: " + check);
+    return 1;
+}
+finally { engine?.Dispose(); }
+
+internal sealed class OfflineHandler : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        throw new HttpRequestException("Simulated offline connection.");
+    }
+}
+
+internal sealed class LostResponseHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
+{
+    private bool dropped;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        var response = await base.SendAsync(request, token);
+        if (!dropped && request.Method == HttpMethod.Put)
+        {
+            dropped = true;
+            response.Dispose();
+            throw new HttpRequestException("Simulated response loss after the real server committed the upload.");
+        }
+        return response;
+    }
+}

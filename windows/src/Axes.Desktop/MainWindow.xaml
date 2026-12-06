@@ -1,0 +1,128 @@
+<Window x:Class="Axes.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Axes" Icon="Assets/axes.ico" Width="1080" Height="810" MinWidth="920" MinHeight="720"
+        Background="#F7FAFC" Foreground="{StaticResource Ink}" WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI" FontSize="14">
+  <Grid Margin="28">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <StackPanel Orientation="Horizontal" Margin="0,0,0,24">
+      <Image Source="Assets/axes.png" Width="60" Height="60" Margin="0,0,16,0"
+             AutomationProperties.Name="Axes Earth logo"/>
+      <StackPanel VerticalAlignment="Center">
+        <TextBlock Text="Axes" FontSize="30" FontWeight="SemiBold" Foreground="#3E6A7E"/>
+        <TextBlock Text="Remote folders, within reach."
+                   Foreground="{StaticResource Muted}" Margin="0,6,0,0"/>
+      </StackPanel>
+    </StackPanel>
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="230"/>
+        <ColumnDefinition Width="24"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+          <TextBlock Text="SERVERS" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Muted}"/>
+          <Button Content="+ Add server" Click="AddServer" Margin="0,12,0,0" HorizontalContentAlignment="Left"/>
+        </StackPanel>
+        <ListBox x:Name="Servers" SelectionChanged="SelectServer" Background="White" BorderBrush="#DCE5EC"
+                 Padding="6" DisplayMemberPath="Name"/>
+      </DockPanel>
+      <Grid Grid.Column="2">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Border Background="White" BorderBrush="#DCE5EC" BorderThickness="1" Padding="16,12"
+                CornerRadius="6" Margin="0,0,0,12">
+          <StackPanel>
+            <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"/>
+            <TextBlock x:Name="Details" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,6,0,12"/>
+            <WrapPanel>
+              <Button x:Name="SyncButton" Content="Sync now" Click="SyncNow"/>
+              <Button x:Name="PauseButton" Content="Pause" Click="PauseSync"/>
+              <Button x:Name="KeepLocalButton" Content="Always local…" Click="KeepLocal"/>
+              <Button x:Name="FreeSpaceButton" Content="Free up space…" Click="FreeSpace"/>
+            </WrapPanel>
+            <TextBlock x:Name="Issue" Foreground="#A63030" TextWrapping="Wrap" Margin="0,10,0,0">
+              <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                  <Style.Triggers>
+                    <Trigger Property="Text" Value="">
+                      <Setter Property="Visibility" Value="Collapsed"/>
+                    </Trigger>
+                  </Style.Triggers>
+                </Style>
+              </TextBlock.Style>
+            </TextBlock>
+          </StackPanel>
+        </Border>
+        <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+          <StackPanel>
+            <TextBlock Text="Connection settings" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,16"/>
+            <TextBlock Text="Name" Margin="0,0,0,5"/>
+            <TextBox x:Name="ServerName" AutomationProperties.Name="Server name" Margin="0,0,0,12"/>
+            <TextBlock Text="WebDAV folder URL" Margin="0,0,0,5"/>
+            <TextBox x:Name="ServerUrl" AutomationProperties.Name="WebDAV folder URL" Margin="0,0,0,12"/>
+            <Grid Margin="0,0,0,12">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition/><ColumnDefinition Width="16"/><ColumnDefinition/>
+              </Grid.ColumnDefinitions>
+              <StackPanel>
+                <TextBlock Text="Username (empty for anonymous access)"
+                           FontSize="12" TextWrapping="Wrap" Margin="0,0,0,5"/>
+                <TextBox x:Name="Username" AutomationProperties.Name="Username"/>
+              </StackPanel>
+              <StackPanel Grid.Column="2">
+                <TextBlock Text="Password (empty to keep saved password)" FontSize="12" Margin="0,0,0,5"/>
+                <PasswordBox x:Name="Password" AutomationProperties.Name="Password"
+                             Padding="8,6" BorderBrush="#B9C9D5"/>
+              </StackPanel>
+            </Grid>
+            <TextBlock Text="Local folder" Margin="0,0,0,5"/>
+            <DockPanel Margin="0,0,0,12">
+              <Button Content="Browse…" DockPanel.Dock="Right" Click="BrowseFolder" Margin="8,0,0,0"/>
+              <TextBox x:Name="LocalFolder" AutomationProperties.Name="Local folder"/>
+            </DockPanel>
+            <TextBlock Text="Files download when opened. Keep important files available locally in Explorer."
+                       TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
+            <CheckBox x:Name="ConnectionEnabled" Content="Enable synchronization for this server" Margin="0,0,0,12"/>
+            <Expander Header="Exclude files or folders" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="One relative file path or folder per line." TextWrapping="Wrap"
+                           Foreground="{StaticResource Muted}" FontSize="12" Margin="0,8,0,0"/>
+                <TextBox x:Name="Exclusions" AutomationProperties.Name="Excluded paths" AcceptsReturn="True"
+                         Height="65" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"
+                         Margin="0,8,0,0"/>
+              </StackPanel>
+            </Expander>
+            <Expander Header="Recent activity and errors" Margin="0,4,0,0">
+              <TextBox x:Name="Activity" AutomationProperties.Name="Recent activity and errors" IsReadOnly="True"
+                       AcceptsReturn="True" TextWrapping="Wrap" Height="140" Margin="0,8,0,0"
+                       VerticalContentAlignment="Top"
+                       VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" Background="White"/>
+            </Expander>
+          </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,16,0,0">
+          <Button Content="Save settings" Click="SaveServer" Background="#165C8B"
+                  Foreground="White" BorderBrush="#165C8B"/>
+          <Button x:Name="OpenFolderButton" Content="Open folder" Click="OpenFolder"/>
+          <Button x:Name="RemoveConnectionButton" Content="Remove connection…" Click="RemoveConnection"
+                  Foreground="#A63030" IsEnabled="False"/>
+        </StackPanel>
+      </Grid>
+    </Grid>
+    <DockPanel Grid.Row="2" Margin="0,20,0,0">
+      <Button x:Name="ExitButton" Content="Exit" DockPanel.Dock="Right" Margin="12,0,0,0"/>
+      <TextBlock Text="Closing this window keeps synchronization running in the notification area."
+                 Foreground="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center"/>
+    </DockPanel>
+  </Grid>
+</Window>

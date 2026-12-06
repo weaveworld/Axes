@@ -1,0 +1,416 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Axes.Sync;
+using Axes.Windows;
+using Windows.Storage.Provider;
+
+if (args.Length != 1)
+{
+    Console.WriteLine("Usage: Axes.WindowsChecks <dedicated WebDAV test folder URL>");
+    return 2;
+}
+var profileId = Guid.NewGuid();
+var credentialId = Guid.NewGuid();
+var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+try
+{
+    WindowsCredentials.Save(credentialId, "test-user", secret);
+    if (WindowsCredentials.Read(credentialId) != secret)
+        throw new Exception("Windows Credential Manager round trip failed.");
+    Console.WriteLine("PASS: Windows Credential Manager round trip");
+    var credentialSettings = Path.GetFullPath(Path.Combine("artifacts", "windows-checks",
+        "credentials-" + profileId.ToString("N") + ".json"));
+    new DesktopSettings
+    {
+        Connections = [new ConnectionProfile
+    {
+        Id = profileId, CredentialId = credentialId, Username = "test-user", Enabled = false
+    }]
+    }.Save(credentialSettings);
+    var savedProfile = DesktopSettings.Load(credentialSettings).Connections.Single();
+    if (savedProfile.CredentialId != credentialId || WindowsCredentials.Read(credentialId) != secret ||
+        File.ReadAllText(credentialSettings).Contains(secret, StringComparison.Ordinal))
+        throw new Exception("A saved credential reference lost its identity or serialized the password.");
+    Console.WriteLine("PASS: settings retain a separate credential reference without storing its password");
+}
+finally { WindowsCredentials.Delete(credentialId); }
+
+using var transport = new CountingHandler(new HttpClientHandler { AllowAutoRedirect = false });
+using var http = new HttpClient(transport);
+var folderName = "cloud-check-" + profileId.ToString("N")[..8];
+var endpoint = new Uri(new Uri(args[0].TrimEnd('/') + '/'), folderName + '/');
+using (var request = new HttpRequestMessage(new HttpMethod("MKCOL"), endpoint))
+using (var response = await http.SendAsync(request))
+    response.EnsureSuccessStatusCode();
+var root = Path.GetFullPath(Path.Combine("artifacts", "windows-checks", folderName));
+var filename = Path.Combine(root, "on-demand.txt");
+var payload = "Remote file, downloaded on demand.\r\n" + new string('x', 100_003);
+using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"), new StringContent(payload)))
+    response.EnsureSuccessStatusCode();
+using (var request = new HttpRequestMessage(new HttpMethod("MKCOL"), new Uri(endpoint, "documents/")))
+using (var response = await http.SendAsync(request))
+    response.EnsureSuccessStatusCode();
+using (var response = await http.PutAsync(new Uri(endpoint, "documents/nested.txt"), new StringContent("nested file")))
+    response.EnsureSuccessStatusCode();
+var remote = new WebDavClient(http, endpoint);
+CloudFilesProvider? provider = null;
+SyncEngine? engine = null;
+var checks = new List<string>();
+try
+{
+    provider = new CloudFilesProvider(root, remote, profileId, "Windows integration test", Console.WriteLine);
+    engine = new SyncEngine(root, remote, log: Console.WriteLine, cloud: provider);
+    Console.WriteLine("Connecting native Cloud Files provider...");
+    await provider.ConnectAsync();
+    await engine.SyncOnceAsync();
+    var info = provider.Inspect(filename);
+    if (!info.IsPlaceholder || !info.IsPartial || !info.IsInSync || transport.Gets != 0)
+        throw new Exception("Initial remote content was not published as an online-only placeholder: " + info);
+    checks.Add("online-only placeholder uses no hydration");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    await engine.SyncOnceAsync();
+    if (!provider.Inspect(filename).IsPartial || transport.Gets != 0)
+        throw new Exception("A repeated synchronization pass hydrated an untouched online-only file.");
+    checks.Add("repeated polling leaves untouched files online-only");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    provider.KeepLocal(Path.Combine(root, "documents"));
+    var nested = Path.Combine(root, "documents", "nested.txt");
+    if (!provider.Inspect(nested).IsPinned || provider.Inspect(nested).IsPartial ||
+        File.ReadAllText(nested) != "nested file")
+        throw new Exception("A folder's always-local policy did not apply to its files.");
+    provider.FreeSpace(Path.Combine(root, "documents"));
+    if (!provider.Inspect(nested).IsPartial || provider.Inspect(nested).IsPinned)
+        throw new Exception("A folder's free-space policy did not apply to its files.");
+    checks.Add("folder policies apply recursively");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    Console.WriteLine("Opening placeholder through ordinary File.ReadAllText...");
+    if (await Task.Run(() => File.ReadAllText(filename)).WaitAsync(TimeSpan.FromSeconds(30)) != payload)
+        throw new Exception("Opening a placeholder did not return the remote content.");
+    await Task.Delay(100);
+    if (provider.Inspect(filename).IsPartial || transport.Gets < 1)
+        throw new Exception("The downloaded file did not become locally available.");
+    checks.Add("ordinary file open hydrates exact remote bytes");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    using (var reader = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read))
+        if ((await engine.SyncOnceAsync()).Failed != 0)
+            throw new Exception("A clean file held open by an application blocked synchronization.");
+    checks.Add("clean files held open by applications remain synchronized");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    provider.FreeSpace(filename);
+    if (!provider.Inspect(filename).IsPartial || !File.Exists(filename))
+        throw new Exception("Freeing local space removed the file name or left data resident.");
+    checks.Add("free up space retains the placeholder");
+    Console.WriteLine("PASS: " + checks[^1]);
+    var beforeFree = transport.Gets;
+    provider.FreeSpace(filename);
+    if (transport.Gets != beforeFree || !provider.Inspect(filename).IsPartial)
+        throw new Exception("Freeing an already online-only file downloaded its contents.");
+    provider.KeepLocal(filename);
+    if (!provider.Inspect(filename).IsPinned || provider.Inspect(filename).IsPartial)
+        throw new Exception("Always available locally did not pin and hydrate the file.");
+    checks.Add("always available locally pins and hydrates");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"),
+        new StringContent("remote update after pinning")))
+        response.EnsureSuccessStatusCode();
+    var pinnedUpdate = await engine.SyncOnceAsync();
+    if (pinnedUpdate.Failed != 0 || pinnedUpdate.Conflicts != 0 ||
+        File.ReadAllText(filename) != "remote update after pinning" || !provider.Inspect(filename).IsPinned ||
+        Directory.GetFiles(root, "*conflict*").Length != 0)
+        throw new Exception("A clean pinned file produced a false conflict during a remote update.");
+    checks.Add("a remote edit updates a clean pinned placeholder without a false conflict");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    provider.FreeSpace(filename);
+    using (var reader = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"),
+            new StringContent("remote edit while a reader is open")))
+            response.EnsureSuccessStatusCode();
+        using (var response = await http.PutAsync(new Uri(endpoint, "z-independent.txt"),
+            new StringContent("another file still synchronizes")))
+            response.EnsureSuccessStatusCode();
+        if ((await engine.SyncOnceAsync()).Failed != 1 ||
+            engine.State.ReadPending().GetValueOrDefault("on-demand.txt")?.Error is null ||
+            !File.Exists(Path.Combine(root, "z-independent.txt")))
+            throw new Exception("A busy cloud file did not retain its error while other files synchronized.");
+    }
+    if ((await engine.SyncOnceAsync()).Failed != 0 ||
+        File.ReadAllText(filename) != "remote edit while a reader is open" || engine.State.ReadPending().Count != 0)
+        throw new Exception("A busy cloud file did not recover when its reader closed.");
+    provider.KeepLocal(filename);
+    checks.Add("a busy cloud file stays pending, allows other files to sync and retries after closing");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    File.WriteAllText(filename, "local edit from a Windows cloud file");
+    if (provider.Inspect(filename).IsInSync)
+        throw new Exception("Windows did not mark a local write as out of sync.");
+    try { provider.FreeSpace(filename); throw new Exception("Dirty local data was allowed to dehydrate."); }
+    catch (IOException) { }
+    if ((await engine.SyncOnceAsync()).Failed != 0 ||
+        await http.GetStringAsync(new Uri(endpoint, "on-demand.txt")) != "local edit from a Windows cloud file")
+        throw new Exception("Local edits in cloud files did not upload.");
+    if (!provider.Inspect(filename).IsInSync || !provider.Inspect(filename).IsPinned)
+        throw new Exception("Upload completion did not restore in-sync/pinned state.");
+    checks.Add("local writes upload; dirty files cannot be evicted");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    File.WriteAllText(filename, "local competing edit");
+    using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"),
+        new StringContent("remote competing edit")))
+        response.EnsureSuccessStatusCode();
+    if ((await engine.SyncOnceAsync()).Conflicts != 1)
+        throw new Exception("A cloud-file conflict was not preserved.");
+    var conflict = Directory.GetFiles(root, "*conflict*").Single();
+    if (File.ReadAllText(conflict) != "local competing edit")
+        throw new Exception("The cloud conflict copy lost the local bytes.");
+    await engine.SyncOnceAsync();
+    provider.FreeSpace(conflict);
+    if (await Task.Run(() => File.ReadAllText(conflict)).WaitAsync(TimeSpan.FromSeconds(30)) != "local competing edit")
+        throw new Exception("The conflict placeholder retained the wrong remote identity.");
+    var renamed = Path.Combine(root, "renamed.txt");
+    File.Move(conflict, renamed);
+    if ((await engine.SyncOnceAsync()).Failed != 0)
+        throw new Exception("Cloud-file rename did not synchronize.");
+    provider.FreeSpace(renamed);
+    if (await Task.Run(() => File.ReadAllText(renamed)).WaitAsync(TimeSpan.FromSeconds(30)) != "local competing edit")
+        throw new Exception("The renamed placeholder retained its old remote identity.");
+    checks.Add("conflict copies and renames keep their own remote identities");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"), new StringContent("remote edit")))
+        response.EnsureSuccessStatusCode();
+    if ((await engine.SyncOnceAsync()).Failed != 0 || File.ReadAllText(filename) != "remote edit")
+        throw new Exception("A pinned file did not receive a remote update.");
+    if (!provider.Inspect(filename).IsPinned)
+        throw new Exception("A remote update lost the file's pinned policy.");
+    checks.Add("remote updates retain always-local policy");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    provider.FreeSpace(filename);
+    using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"),
+        new StringContent("new online version")))
+        response.EnsureSuccessStatusCode();
+    var beforeUpdate = transport.Gets;
+    await engine.SyncOnceAsync();
+    if (!provider.Inspect(filename).IsPartial || transport.Gets != beforeUpdate)
+        throw new Exception("An online-only remote update downloaded file contents.");
+    if (await Task.Run(() => File.ReadAllText(filename)).WaitAsync(TimeSpan.FromSeconds(30)) != "new online version")
+        throw new Exception("An updated placeholder returned an obsolete remote version.");
+    provider.FreeSpace(filename);
+    engine.Dispose();
+    engine = null;
+    provider.Dispose();
+    provider = new CloudFilesProvider(root, remote, profileId, "Windows integration test", Console.WriteLine);
+    engine = new SyncEngine(root, remote, log: Console.WriteLine, cloud: provider);
+    await provider.ConnectAsync();
+    if (await Task.Run(() => File.ReadAllText(filename)).WaitAsync(TimeSpan.FromSeconds(30)) != "new online version")
+        throw new Exception("A persisted placeholder could not hydrate after reconnect.");
+    checks.Add("updated and restarted placeholders hydrate the correct version");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    provider.FreeSpace(filename);
+    using (var response = await http.DeleteAsync(new Uri(endpoint, "on-demand.txt")))
+        response.EnsureSuccessStatusCode();
+    var beforeDelete = transport.Gets;
+    if ((await engine.SyncOnceAsync()).Failed != 0 || File.Exists(filename) || transport.Gets != beforeDelete)
+        throw new Exception("A remotely deleted online-only placeholder was not removed.");
+    checks.Add("remote deletion removes an online-only placeholder without hydration");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    using (var response = await http.DeleteAsync(new Uri(endpoint, "renamed.txt")))
+        response.EnsureSuccessStatusCode();
+    if ((await engine.SyncOnceAsync()).Failed != 0 || File.Exists(renamed) ||
+        !Directory.EnumerateFiles(Path.Combine(root, ".axes-sync", "recovery"), "renamed.txt",
+            SearchOption.AllDirectories).Any(p => File.ReadAllText(p) == "local competing edit"))
+        throw new Exception("Deleting a cached cloud file did not retain its recovery bytes.");
+    checks.Add("cached cloud-file deletion preserves recovery bytes");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    engine.Dispose();
+    engine = null;
+    provider.Dispose();
+    using var shutdown = new CancellationTokenSource();
+    provider = new CloudFilesProvider(root, remote, profileId, "Windows integration test", Console.WriteLine,
+        shutdown.Token);
+    await provider.ConnectAsync();
+    transport.BlockGets = true;
+    var blocked = Task.Run(() => provider.KeepLocal(Path.Combine(root, "z-independent.txt")));
+    try
+    {
+        await transport.GetStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        shutdown.Cancel();
+        try
+        {
+            await blocked.WaitAsync(TimeSpan.FromSeconds(5));
+            throw new Exception("A cancelled download unexpectedly hydrated the placeholder.");
+        }
+        catch (Exception error) when (shutdown.IsCancellationRequested && error is IOException or
+            System.Runtime.InteropServices.COMException or System.ComponentModel.Win32Exception or
+            OperationCanceledException)
+        { }
+    }
+    finally { transport.BlockGets = false; }
+    checks.Add("session cancellation promptly stops a stalled on-demand download");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    provider.Dispose();
+    await using (var session = new SyncSession(new ConnectionProfile
+    {
+        Id = profileId,
+        Name = "Windows integration test",
+        Url = endpoint.AbsoluteUri,
+        LocalFolder = root
+    }, 60))
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (session.Status.Phase != "Up to date")
+            await Task.Delay(50, deadline.Token);
+        session.Paused = true;
+        var beforeRecovery = session.Status.LastSync;
+        var pausedFilename = Path.Combine(root, "paused-local.txt");
+        File.WriteAllText(pausedFilename, "uploaded only by the manual pass");
+        var nestedFilename = Path.Combine(root, "documents", "nested.txt");
+        session.Cloud!.FreeSpace(nestedFilename);
+        using (var response = await http.PutAsync(new Uri(endpoint, "documents/nested.txt"),
+            new StringContent("remote edit while paused")))
+            response.EnsureSuccessStatusCode();
+        try
+        {
+            await Task.Run(() => File.ReadAllText(nestedFilename)).WaitAsync(TimeSpan.FromSeconds(5));
+            throw new Exception("A stale placeholder unexpectedly opened without a metadata refresh.");
+        }
+        catch (IOException) { }
+        await Task.Delay(500);
+        if (session.Status.Error is null || session.Status.LastSync != beforeRecovery ||
+            session.Status.Phase == "Synchronizing")
+            throw new Exception("A paused download error was hidden or started an automatic synchronization pass.");
+        using (var response = await http.GetAsync(new Uri(endpoint, "paused-local.txt")))
+            if (response.StatusCode != System.Net.HttpStatusCode.NotFound)
+                throw new Exception(
+                    "A failed file open triggered an automatic upload while synchronization was paused.");
+        var beforeManual = session.Status.LastSync;
+        session.RequestSync();
+        while (session.Status.LastSync <= beforeManual)
+            await Task.Delay(50, deadline.Token);
+        if (await http.GetStringAsync(new Uri(endpoint, "paused-local.txt")) != "uploaded only by the manual pass")
+            throw new Exception("A manual pass did not synchronize the paused connection.");
+    }
+    checks.Add("pause blocks automatic recovery passes while allowing an explicit manual sync");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    using (var response = await http.PutAsync(new Uri(endpoint, "swap-a.txt"), new StringContent("alpha")))
+        response.EnsureSuccessStatusCode();
+    using (var response = await http.PutAsync(new Uri(endpoint, "swap-b.txt"), new StringContent("beta")))
+        response.EnsureSuccessStatusCode();
+    provider = new CloudFilesProvider(root, remote, profileId, "Windows integration test", Console.WriteLine);
+    engine = new SyncEngine(root, remote, log: Console.WriteLine, cloud: provider);
+    await provider.ConnectAsync();
+    await engine.SyncOnceAsync();
+    var first = Path.Combine(root, "swap-a.txt");
+    var second = Path.Combine(root, "swap-b.txt");
+    var moved = Path.Combine(root, "swap-temp.txt");
+    File.Move(first, moved);
+    File.Move(second, first);
+    File.Move(moved, second);
+    Console.WriteLine("Swapped placeholder states: " + provider.Inspect(first) + "; " + provider.Inspect(second));
+    var swapped = await engine.SyncOnceAsync();
+    if (swapped.Failed != 0 || await http.GetStringAsync(new Uri(endpoint, "swap-a.txt")) != "beta" ||
+        await http.GetStringAsync(new Uri(endpoint, "swap-b.txt")) != "alpha")
+        throw new Exception("Swapping tracked placeholders did not synchronize the contents at their new paths.");
+    checks.Add("swapping tracked placeholders synchronizes the content at both paths");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    var vanished = Path.Combine(root, "deleted-during-upload.txt");
+    File.WriteAllText(vanished, "removed while the upload completes");
+    transport.AfterPut = request =>
+    {
+        if (request.RequestUri!.AbsolutePath.EndsWith("/deleted-during-upload.txt", StringComparison.Ordinal))
+            File.Delete(vanished);
+    };
+    try { await engine.SyncOnceAsync(); }
+    finally { transport.AfterPut = null; }
+    await engine.SyncOnceAsync();
+    using (var response = await http.GetAsync(new Uri(endpoint, "deleted-during-upload.txt")))
+        if (File.Exists(vanished) || response.StatusCode != System.Net.HttpStatusCode.NotFound)
+            throw new Exception("A file deleted during its upload was resurrected on the next pass.");
+    checks.Add("deletion during a committed upload stays deleted on the next pass");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    var busyUpload = Path.Combine(root, "busy-after-upload.txt");
+    File.WriteAllText(busyUpload, "first uploaded version");
+    FileStream? heldUpload = null;
+    transport.AfterPut = request =>
+    {
+        if (request.RequestUri!.AbsolutePath.EndsWith("/busy-after-upload.txt", StringComparison.Ordinal))
+            heldUpload = new FileStream(busyUpload, FileMode.Open, FileAccess.Read, FileShare.Read);
+    };
+    try { await engine.SyncOnceAsync(); }
+    finally { transport.AfterPut = null; heldUpload?.Dispose(); }
+    File.WriteAllText(busyUpload, "a subsequent local edit");
+    var busyResult = await engine.SyncOnceAsync();
+    if (busyResult.Failed != 0 || busyResult.Conflicts != 0 ||
+        await http.GetStringAsync(new Uri(endpoint, "busy-after-upload.txt")) != "a subsequent local edit")
+        throw new Exception("A locked metadata update turned the client's own upload into a false conflict.");
+    checks.Add("a local metadata lock after upload does not cause a false conflict on the next edit");
+    Console.WriteLine("PASS: " + checks[^1]);
+
+    var report = new { endpoint = endpoint.AbsoluteUri, root, checks, completed = DateTimeOffset.UtcNow };
+    File.WriteAllText(Path.Combine(Directory.GetParent(root)!.FullName, folderName + ".json"),
+        JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+    return 0;
+}
+
+catch (Exception error)
+{
+    Console.Error.WriteLine(error);
+    if (engine is not null)
+        foreach (var pending in engine.State.ReadPending().Values)
+            Console.Error.WriteLine($"Pending {pending.Path}: {pending.Error}");
+    return 1;
+}
+finally
+{
+    try { engine?.Dispose(); }
+    finally
+    {
+        try { provider?.Dispose(); }
+        finally
+        {
+            if (provider is not null)
+                StorageProviderSyncRootManager.Unregister(provider.RegistrationId);
+        }
+    }
+}
+
+internal sealed class CountingHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
+{
+    private int gets;
+    public int Gets => Volatile.Read(ref gets);
+    public bool BlockGets { get; set; }
+    public Action<HttpRequestMessage>? AfterPut { get; set; }
+    public TaskCompletionSource GetStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        if (request.Method == HttpMethod.Get)
+        {
+            Interlocked.Increment(ref gets);
+            if (BlockGets)
+            {
+                GetStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+        }
+        var response = await base.SendAsync(request, token);
+        if (request.Method == HttpMethod.Put)
+            AfterPut?.Invoke(request);
+        return response;
+    }
+}

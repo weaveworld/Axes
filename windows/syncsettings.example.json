@@ -1,0 +1,21 @@
+{
+  "pollIntervalSeconds": 30,
+  "connections": [
+    {
+      "name": "Work",
+      "url": "https://dav.example.com/files/",
+      "localFolder": "D:\\Sync\\Work",
+      "username": "your-user",
+      "passwordEnvironmentVariable": "AXES_DAV_WORK_PASSWORD",
+      "excludedPaths": ["Archive", "Temporary"]
+    },
+    {
+      "name": "Home",
+      "url": "https://home.example.com/dav/",
+      "localFolder": "D:\\Sync\\Home",
+      "username": "your-user",
+      "passwordEnvironmentVariable": "AXES_DAV_HOME_PASSWORD",
+      "excludedPaths": []
+    }
+  ]
+}
