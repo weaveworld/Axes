@@ -52,6 +52,7 @@ dotnet run --project src/Axes.Desktop -c Release
 4. **Sync now** requests a pass immediately; **Pause** suspends polling after the current pass. Opening an online-only
    file can still download it while polling is paused. Closing the window keeps the application in the notification area;
    use **Exit** in the window or tray menu to stop it.
+   A left click on the tray icon shows or hides the window; right click opens its menu.
 5. Settings live in `%LOCALAPPDATA%\Axes\settings.json`. Passwords live in Windows Credential Manager under
    `Axes/<credential-id>`; JSON stores only the reference. An empty password field keeps the saved password.
    Replacement credentials are staged separately and the running connection changes only after settings are saved.
@@ -66,7 +67,7 @@ dotnet run --project src/Axes.Desktop -c Release
 
 Cloud Files registrations persist across application exits so existing placeholders reconnect on the next launch.
 The application must be running to download an online-only file. Keep the published application folder in a stable
-location. There is no installer or automatic startup registration yet.
+location when running an unpacked build. The installer provides a stable location and optional startup at sign-in.
 
 ## Configure and run the command-line application
 
@@ -204,7 +205,41 @@ before sharing; the `windows/artifacts` directory is gitignored.
 5. `tests/Axes.Sync.Tests`: HTTP integration tests and a test-only WebDAV server.
 6. `tools/Axes.WebDavChecks` and `tools/Axes.WindowsChecks`: opt-in live integration checks.
 
-## Publish a Windows x64 build
+## Build the Windows installer
+
+Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the repository root:
+
+```powershell
+./windows/installer/build.ps1
+```
+
+The script restores locked dependencies, publishes a self-contained x64 application and compiles
+`windows/artifacts/installer/Axes-Setup-0.1.0-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
+`windows/Directory.Build.props` owns the version shared by application assemblies and setup.
+
+Setup installs for the current user under `%LOCALAPPDATA%/Programs/Axes`, adds a Start menu shortcut and offers
+startup at sign-in. It needs no administrator privileges or separate .NET installation. Upgrades request a graceful
+shutdown before replacing the application. Setup aborts if the application cannot exit safely.
+
+Uninstall stops Axes and removes its normal configuration's Explorer registrations. Downloaded files, unsynchronized
+local files, settings, saved credentials and recovery data are retained. Online-only names disappear locally.
+The previous synchronization baselines and transfer queue are archived under `.axes-sync/recovery/removed-connection-*`
+so reinstalling starts with a fresh merge. Use **Remove connection** before uninstalling to delete saved credentials.
+For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <filename>` before uninstalling.
+The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
+
+The Windows installer workflow can be run manually to produce downloadable build artifacts. Pushing a version tag
+matching the shared version (for example `v0.1.0`) builds/tests the app and attaches the installer and checksum to a
+GitHub Release. These builds are unsigned; code signing requires a separately configured signing identity.
+The installer builder is [Inno Setup](https://jrsoftware.org/).
+
+`./windows/installer/test.ps1` checks per-user installation, startup selection, updating a running instance,
+aborting removal when cleanup cannot run, and uninstalling without changing retained files/settings. Run it in a
+Windows profile without an existing Axes installation, configured connections, shortcut or startup entry.
+It uses an isolated folder under `windows/artifacts/installer-checks` and removes its test installation afterward.
+
+## Publish an unpacked Windows x64 build
 
 ```powershell
 dotnet publish src/Axes.Desktop -c Release -r win-x64 --self-contained true -o artifacts/app

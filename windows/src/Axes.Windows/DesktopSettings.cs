@@ -1,4 +1,6 @@
+using System.Security.Principal;
 using System.Text.Json;
+using Windows.Storage.Provider;
 
 namespace Axes.Windows;
 
@@ -13,6 +15,31 @@ public sealed record ConnectionProfile
     public bool UseCloudFiles { get; init; } = true;
     public bool Enabled { get; init; } = true;
     public string[] ExcludedPaths { get; init; } = [];
+
+    public void DetachLocalFolder()
+    {
+        var stateDirectory = Path.Combine(LocalFolder, ".axes-sync");
+        using var folderLock = Directory.Exists(stateDirectory) ? new FileStream(
+            Path.Combine(stateDirectory, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
+        if (File.Exists(Path.Combine(stateDirectory, "state.db")))
+        {
+            var recovery = Path.Combine(stateDirectory, "recovery", "removed-connection-" + Guid.NewGuid());
+            Directory.CreateDirectory(recovery);
+            // Unregistering removes online-only names. Retire the baseline to prevent remote deletions on reconnect,
+            // and keep the previous queue and staged bytes available for recovery.
+            foreach (var name in new[] { "state.db", "state.db-wal", "state.db-shm" })
+                if (File.Exists(Path.Combine(stateDirectory, name)))
+                    File.Move(Path.Combine(stateDirectory, name), Path.Combine(recovery, name));
+            if (Directory.Exists(Path.Combine(stateDirectory, "transfers")))
+                Directory.Move(Path.Combine(stateDirectory, "transfers"), Path.Combine(recovery, "transfers"));
+        }
+        if (UseCloudFiles)
+        {
+            var registrationId = "Axes!" + WindowsIdentity.GetCurrent().User!.Value + "!" + Id;
+            if (StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(p => p.Id == registrationId))
+                StorageProviderSyncRootManager.Unregister(registrationId);
+        }
+    }
 }
 
 public sealed record DesktopSettings

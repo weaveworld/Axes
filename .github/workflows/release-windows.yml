@@ -1,0 +1,56 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: windows/global.json
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = ([xml](Get-Content windows/Directory.Build.props -Raw)).Project.PropertyGroup.Version
+          if ($env:RELEASE_TAG -cne "v$version") { throw 'The tag must match Directory.Build.props.' }
+      - name: Restore and test
+        shell: pwsh
+        run: |
+          dotnet restore windows/Axes.slnx --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test windows/Axes.slnx -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: ./windows/installer/build.ps1
+      - name: Test installer lifecycle
+        shell: pwsh
+        run: ./windows/installer/test.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Axes-Windows-installer
+          path: windows/artifacts/installer/*
+          if-no-files-found: error
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $assets = @(Get-ChildItem windows/artifacts/installer -File | ForEach-Object FullName)
+          gh release create $env:RELEASE_TAG @assets --verify-tag --generate-notes --title "Axes $env:RELEASE_TAG"

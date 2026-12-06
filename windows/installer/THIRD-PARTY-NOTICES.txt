@@ -1,0 +1,35 @@
+Axes third-party notices
+========================
+
+Axes is licensed under Apache License 2.0; see LICENSE.
+The bundled components retain their own licenses and copyright notices.
+
+.NET runtime and Windows Desktop runtime
+  Copyright (c) .NET Foundation and Contributors. MIT License.
+  The original runtime license and third-party notices are included under
+  licenses/microsoft.netcore.app.runtime.win-x64/ and
+  licenses/microsoft.windowsdesktop.app.runtime.win-x64/.
+
+Microsoft.Data.Sqlite and Microsoft.Data.Sqlite.Core
+  Copyright (c) .NET Foundation and Contributors. MIT License.
+  See licenses/Microsoft.Data.Sqlite-LICENSE.txt.
+
+SQLitePCLRaw
+  Copyright SourceGear, LLC. Apache License 2.0; see LICENSE.
+  See licenses/SQLitePCLRaw-NOTICE.txt for the original component notices.
+
+SQLite native library
+  See the original notice under licenses/sqlite/.
+
+Vanara.Core, Vanara.PInvoke.CldApi and Vanara.PInvoke.Kernel32
+  Copyright (c) 2017 David Hall. MIT License.
+  See licenses/Vanara-LICENSE.txt.
+
+Windows SDK .NET projections and WinRT.Runtime
+  Copyright Microsoft Corporation. All rights reserved.
+  Provided through Microsoft.Windows.SDK.NET.Ref under its Windows SDK terms:
+  https://aka.ms/WinSDKLicenseURL
+
+Inno Setup
+  Copyright (C) Jordan Russell. Portions Copyright (C) Martijn Laan.
+  Installer builder: https://jrsoftware.org/.

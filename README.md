@@ -12,6 +12,8 @@ files on demand, local caching and offline availability through Windows Explorer
 
 The Windows application, command-line client, tests and build instructions are in [windows](windows/README.md).
 Builds require the free .NET 10 SDK; Visual Studio is optional.
+The [installer instructions](windows/README.md#build-the-windows-installer) produce a self-contained setup EXE
+with optional startup at sign-in.
 
 ```powershell
 cd windows

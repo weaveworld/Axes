@@ -362,6 +362,28 @@ try
     checks.Add("a local metadata lock after upload does not cause a false conflict on the next edit");
     Console.WriteLine("PASS: " + checks[^1]);
 
+    var unsynchronized = Path.Combine(root, "keep-after-uninstall.txt");
+    File.WriteAllText(unsynchronized, "unsynchronized local bytes");
+    provider.FreeSpace(Path.Combine(root, "swap-a.txt"));
+    engine.Dispose();
+    engine = null;
+    provider.Dispose();
+    new ConnectionProfile { Id = profileId, LocalFolder = root }.DetachLocalFolder();
+    if (StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(p => p.Id == provider.RegistrationId) ||
+        File.ReadAllText(unsynchronized) != "unsynchronized local bytes" ||
+        File.Exists(Path.Combine(root, ".axes-sync", "state.db")) ||
+        Directory.GetFiles(Path.Combine(root, ".axes-sync", "recovery"), "state.db",
+            SearchOption.AllDirectories).Length == 0)
+        throw new Exception("Detaching lost local data, kept a stale baseline or left an Explorer registration.");
+    engine = new SyncEngine(root, remote);
+    var reconnected = await engine.SyncOnceAsync();
+    using (var response = await http.GetAsync(new Uri(endpoint, "swap-a.txt")))
+        if (reconnected.Failed != 0 || response.StatusCode != System.Net.HttpStatusCode.OK ||
+            !File.Exists(Path.Combine(root, "swap-a.txt")))
+            throw new Exception("Reconnecting after detachment propagated a placeholder removal as a deletion.");
+    checks.Add("uninstall detachment preserves local bytes and recovery state; reconnect keeps remote files");
+    Console.WriteLine("PASS: " + checks[^1]);
+
     var report = new { endpoint = endpoint.AbsoluteUri, root, checks, completed = DateTimeOffset.UtcNow };
     File.WriteAllText(Path.Combine(Directory.GetParent(root)!.FullName, folderName + ".json"),
         JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
@@ -384,7 +406,8 @@ finally
         try { provider?.Dispose(); }
         finally
         {
-            if (provider is not null)
+            if (provider is not null &&
+                StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(p => p.Id == provider.RegistrationId))
                 StorageProviderSyncRootManager.Unregister(provider.RegistrationId);
         }
     }

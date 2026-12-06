@@ -7,6 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <Product>Axes</Product>
+    <Version>0.1.0</Version>
     <Authors>Axes contributors</Authors>
     <Copyright>Copyright © 2026 Axes contributors</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

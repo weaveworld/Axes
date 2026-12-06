@@ -1,12 +1,10 @@
 using System.Diagnostics;
 using System.IO;
-using System.Security.Principal;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using Axes.Sync;
 using Axes.Windows;
-using Windows.Storage.Provider;
 using Forms = System.Windows.Forms;
 
 namespace Axes.Desktop;
@@ -18,6 +16,8 @@ public partial class MainWindow : Window
     private readonly Dictionary<Guid, SyncSession> sessions = [];
     private readonly Forms.NotifyIcon tray;
     private readonly DispatcherTimer timer;
+    private readonly EventWaitHandle shutdownSignal;
+    private readonly RegisteredWaitHandle shutdownWait;
     private ConnectionProfile? selected;
     private bool exiting;
     private string? formError;
@@ -45,11 +45,27 @@ public partial class MainWindow : Window
         menu.Items.Add("Exit", null, async (_, _) => await ExitAsync());
         ExitButton.Click += async (_, _) => await ExitAsync();
         tray.ContextMenuStrip = menu;
-        tray.DoubleClick += (_, _) => { Show(); WindowState = WindowState.Normal; Activate(); };
+        tray.MouseClick += (_, e) =>
+        {
+            if (e.Button != Forms.MouseButtons.Left)
+                return;
+            if (IsVisible && WindowState != WindowState.Minimized)
+                Hide();
+            else
+            {
+                Show();
+                if (WindowState == WindowState.Minimized)
+                    WindowState = WindowState.Normal;
+                Activate();
+            }
+        };
         Closing += (_, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => RefreshStatus();
         timer.Start();
+        shutdownSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\Axes.Shutdown");
+        shutdownWait = ThreadPool.RegisterWaitForSingleObject(shutdownSignal,
+            (_, _) => Dispatcher.InvokeAsync(ExitAsync), null, Timeout.Infinite, executeOnlyOnce: true);
         foreach (var profile in settings.Connections.Where(p => p.Enabled))
             sessions.Add(profile.Id, new SyncSession(profile, settings.PollIntervalSeconds));
         Servers.ItemsSource = settings.Connections;
@@ -201,27 +217,7 @@ public partial class MainWindow : Window
             IsEnabled = false;
             if (sessions.Remove(profile.Id, out var session))
                 await session.DisposeAsync();
-            var stateDirectory = Path.Combine(profile.LocalFolder, ".axes-sync");
-            using var folderLock = Directory.Exists(stateDirectory) ? new FileStream(
-                Path.Combine(stateDirectory, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
-            if (File.Exists(Path.Combine(stateDirectory, "state.db")))
-            {
-                var recovery = Path.Combine(stateDirectory, "recovery", "removed-connection-" + Guid.NewGuid());
-                Directory.CreateDirectory(recovery);
-                // Unregistering removes online-only placeholders. Reconnecting must start with a fresh merge,
-                // rather than propagating those missing placeholders as deletions. Retain the old queue and bytes.
-                foreach (var name in new[] { "state.db", "state.db-wal", "state.db-shm" })
-                    if (File.Exists(Path.Combine(stateDirectory, name)))
-                        File.Move(Path.Combine(stateDirectory, name), Path.Combine(recovery, name));
-                if (Directory.Exists(Path.Combine(stateDirectory, "transfers")))
-                    Directory.Move(Path.Combine(stateDirectory, "transfers"), Path.Combine(recovery, "transfers"));
-            }
-            if (profile.UseCloudFiles)
-            {
-                var registrationId = "Axes!" + WindowsIdentity.GetCurrent().User!.Value + "!" + profile.Id;
-                if (StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(p => p.Id == registrationId))
-                    StorageProviderSyncRootManager.Unregister(registrationId);
-            }
+            profile.DetachLocalFolder();
             var candidate = settings with
             {
                 Connections = settings.Connections.Where(p => p.Id != profile.Id).ToList()
@@ -352,6 +348,8 @@ public partial class MainWindow : Window
             sessions.Clear();
             tray.Icon?.Dispose();
             tray.Dispose();
+            shutdownWait.Unregister(null);
+            shutdownSignal.Dispose();
             System.Windows.Application.Current.Shutdown();
         }
     }
