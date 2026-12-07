@@ -16,6 +16,7 @@ No rclone, WinFsp or Visual Studio installation is required.
 7. WPF settings and status window, independent server sessions, pause/resume, activity/errors and a notification-area icon.
 8. Password storage in Windows Credential Manager, separate from the settings file and synchronization database.
 9. Native Explorer placeholders, download on opening, folder/file pinning and freeing cached local space.
+10. RFC 6578 DAV Sync with persistent collection tokens and cached remote metadata; ordinary WebDAV fallback.
 
 ## Build and test
 
@@ -113,6 +114,13 @@ location when running an unpacked build. The installer provides a stable locatio
    Existing files absent from the other side are copied there; their absence is not treated as a deletion.
 2. After a successful baseline exists, a change on one side propagates to the other. Deletions propagate too.
    Only tracked files can cause deletion; directory listings must complete successfully before reconciliation.
+   A Depth:0 PROPFIND discovers capabilities without enumerating folder members. Servers advertising
+   `sync-collection` use an initial REPORT snapshot and then incremental reports per folder.
+   Tokens and the corresponding remote tree are saved atomically in SQLite, so restart recovery can replay changes
+   even after the server reports no further updates. Expired tokens trigger a fresh collection snapshot.
+   Paginated reports are accumulated before reconciliation; unsupported servers use recursive PROPFIND.
+   Changing exclusions rebuilds the filtered remote snapshot. Synchronization still polls the server.
+   Metadata caches from earlier builds are refreshed once; file baselines and queued transfers are retained.
 3. When both sides edit a file differently, the remote version occupies the original path. The current local version
    is copied beside it as `name (conflict <unique-id>).ext` and is uploaded on the next pass.
 4. An edit wins against a concurrent deletion: a local edit recreates a remotely deleted file, and a remote edit
@@ -134,7 +142,7 @@ location when running an unpacked build. The installer provides a stable locatio
 
 1. The client polls both sides. Ordinary/dirty local files are hashed; unchanged Cloud Files placeholders use Windows'
    in-sync state without downloading their contents. It does not yet use filesystem notifications,
-   RFC 6578 change tokens, parallel transfers within a connection or resumable/chunked transfers.
+   parallel transfers within a connection or resumable/chunked transfers.
 2. Strong ETags are required to overwrite or delete remote files safely. Servers without them can be read and
    accept new files, but unsafe updates/deletions remain pending with an error. Weak/missing ETags require full reads
    to detect remote content changes. Servers must enforce HTTP preconditions atomically with the write or deletion;
@@ -186,7 +194,8 @@ before sharing; the `windows/artifacts` directory is gitignored.
 ./dev.ps1 windows
 ```
 
-1. WebDAV checks cover uploads/downloads, edits on both sides, stale conditional writes, conflicts, deletions,
+1. WebDAV checks cover uploads/downloads, incremental reports and token persistence across restart when supported,
+   edits on both sides, stale conditional writes, conflicts, deletions,
    offline restart, lost upload responses, nested Unicode names and exact binary content.
    Reports are written to `windows/artifacts/webdav-checks/*.json`.
 2. Windows checks use the real Cloud Files driver and Windows Credential Manager. They verify metadata-only

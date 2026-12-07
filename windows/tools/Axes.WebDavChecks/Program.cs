@@ -11,7 +11,8 @@ if (args.Length != 1)
     Console.WriteLine("Usage: Axes.WebDavChecks <WebDAV server URL>");
     return 2;
 }
-using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+using var transport = new ListingCounterHandler(new HttpClientHandler { AllowAutoRedirect = false });
+using var http = new HttpClient(transport);
 http.Timeout = TimeSpan.FromSeconds(30);
 var id = "axes-test-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8];
 var endpoint = new Uri(new Uri(args[0].TrimEnd('/') + '/'), id + '/');
@@ -34,6 +35,24 @@ try
         throw new Exception("Initial upload failed.");
     checks.Add("upload");
 
+    var supportsSync = transport.Reports > 0;
+    var propFinds = transport.PropFinds;
+    var reports = transport.Reports;
+    result = await engine.SyncOnceAsync();
+    if (result != new SyncResult(0, 0, 0, 0, 0) || supportsSync &&
+        (transport.PropFinds != propFinds || transport.Reports <= reports))
+        throw new Exception("An idle pass did not use incremental reports or the full-listing fallback correctly.");
+    engine.Dispose();
+    engine = null;
+    engine = new SyncEngine(local, remote);
+    reports = transport.Reports;
+    result = await engine.SyncOnceAsync();
+    if (result != new SyncResult(0, 0, 0, 0, 0) || supportsSync &&
+        (transport.PropFinds != propFinds || transport.Reports <= reports))
+        throw new Exception("The remote listing and synchronization token did not survive restart.");
+    checks.Add(supportsSync ? "DAV Sync reports and cached listings survive restart without PROPFIND" :
+        "ordinary WebDAV full-listing fallback");
+
     using (var response = await http.PutAsync(new Uri(endpoint, "remote.txt"),
         new StringContent("first remote version")))
         response.EnsureSuccessStatusCode();
@@ -42,7 +61,7 @@ try
         throw new Exception("Initial download failed.");
     checks.Add("download");
 
-    var originalTag = (await remote.ListAsync(new Regex("^$"), default))["local.txt"].ETag;
+    var originalTag = (await remote.ListAsync(new Regex("^$"), default)).Entries["local.txt"].ETag;
     using (var request = new HttpRequestMessage(HttpMethod.Put, new Uri(endpoint, "local.txt")))
     {
         request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse("\"deliberately-stale\""));
@@ -59,7 +78,7 @@ try
     result = await engine.SyncOnceAsync();
     if (result.Uploaded != 1 || await http.GetStringAsync(new Uri(endpoint, "local.txt")) != "second local version")
         throw new Exception("Local edit was not uploaded.");
-    var updatedTag = (await remote.ListAsync(new Regex("^$"), default))["local.txt"].ETag;
+    var updatedTag = (await remote.ListAsync(new Regex("^$"), default)).Entries["local.txt"].ETag;
     if (originalTag == updatedTag)
         throw new Exception("The ETag did not change after a content update.");
     checks.Add("local edit and ETag update");
@@ -166,6 +185,21 @@ catch (Exception error)
     return 1;
 }
 finally { engine?.Dispose(); }
+
+internal sealed class ListingCounterHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
+{
+    public int Reports { get; private set; }
+    public int PropFinds { get; private set; }
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        var response = await base.SendAsync(request, token);
+        if (request.Method.Method == "REPORT" && response.StatusCode == HttpStatusCode.MultiStatus)
+            Reports++;
+        if (request.Method.Method == "PROPFIND")
+            PropFinds++;
+        return response;
+    }
+}
 
 internal sealed class OfflineHandler : HttpMessageHandler
 {

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.Data.Sqlite;
 
 namespace Axes.Sync;
@@ -33,6 +34,11 @@ public sealed class SyncState : IDisposable
                 CREATE TABLE IF NOT EXISTS pending (
                     path TEXT PRIMARY KEY COLLATE PATH, kind TEXT NOT NULL, hash TEXT, payload TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0, error TEXT);
+                CREATE TABLE IF NOT EXISTS remote_collections (
+                    path TEXT PRIMARY KEY COLLATE PATH, token TEXT, exclusions TEXT);
+                CREATE TABLE IF NOT EXISTS remote_entries (
+                    path TEXT PRIMARY KEY COLLATE PATH, directory INTEGER NOT NULL, etag TEXT,
+                    length INTEGER, modified TEXT);
                 """;
             if (!readOnly)
                 command.ExecuteNonQuery();
@@ -52,6 +58,97 @@ public sealed class SyncState : IDisposable
             connection.Dispose();
             throw;
         }
+    }
+
+    private const string RemoteListingVersion = "1\n";
+
+    public RemoteListing? ReadRemoteListing(string exclusions)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT exclusions FROM remote_collections WHERE path = '';";
+        if (command.ExecuteScalar() as string != RemoteListingVersion + exclusions)
+            return null;
+        var tokens = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        command.CommandText = "SELECT path, token FROM remote_collections;";
+        using (var reader = command.ExecuteReader())
+            while (reader.Read())
+                tokens.Add(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+        var entries = new Dictionary<string, RemoteEntry>(StringComparer.OrdinalIgnoreCase);
+        command.CommandText = "SELECT path, directory, etag, length, modified FROM remote_entries;";
+        using (var reader = command.ExecuteReader())
+            while (reader.Read())
+            {
+                var path = reader.GetString(0);
+                entries.Add(path, new RemoteEntry(path, reader.GetBoolean(1),
+                    reader.IsDBNull(2) ? null : reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetInt64(3),
+                    reader.IsDBNull(4) ? null : DateTimeOffset.Parse(reader.GetString(4), CultureInfo.InvariantCulture)));
+            }
+        return new RemoteListing(entries, tokens);
+    }
+
+    public void SaveRemoteListing(RemoteListing listing, string exclusions, RemoteListing? previous)
+    {
+        // A token is only useful with the exact listing it describes. Publish both in one durable transaction.
+        using var transaction = connection.BeginTransaction();
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        if (previous is null)
+        {
+            command.CommandText = "DELETE FROM remote_entries; DELETE FROM remote_collections;";
+            command.ExecuteNonQuery();
+        }
+        else
+        {
+            command.CommandText = "DELETE FROM remote_entries WHERE path = $path;";
+            foreach (var path in previous.Entries.Keys.Except(listing.Entries.Keys, StringComparer.OrdinalIgnoreCase))
+            {
+                command.Parameters.Clear();
+                command.Parameters.AddWithValue("$path", path);
+                command.ExecuteNonQuery();
+            }
+            command.CommandText = "DELETE FROM remote_collections WHERE path = $path;";
+            foreach (var path in previous.Tokens.Keys.Except(listing.Tokens.Keys, StringComparer.OrdinalIgnoreCase))
+            {
+                command.Parameters.Clear();
+                command.Parameters.AddWithValue("$path", path);
+                command.ExecuteNonQuery();
+            }
+        }
+        command.CommandText = """
+            INSERT INTO remote_entries VALUES ($path, $directory, $etag, $length, $modified)
+            ON CONFLICT(path) DO UPDATE SET path = excluded.path, directory = excluded.directory, etag = excluded.etag,
+                length = excluded.length, modified = excluded.modified;
+            """;
+        foreach (var entry in listing.Entries.Values)
+        {
+            if (previous?.Entries.GetValueOrDefault(entry.Path) == entry)
+                continue;
+            command.Parameters.Clear();
+            command.Parameters.AddWithValue("$path", entry.Path);
+            command.Parameters.AddWithValue("$directory", entry.IsDirectory);
+            command.Parameters.AddWithValue("$etag", (object?)entry.ETag ?? DBNull.Value);
+            command.Parameters.AddWithValue("$length", (object?)entry.Length ?? DBNull.Value);
+            command.Parameters.AddWithValue("$modified",
+                (object?)entry.Modified?.ToString("O", CultureInfo.InvariantCulture) ?? DBNull.Value);
+            command.ExecuteNonQuery();
+        }
+        command.CommandText = """
+            INSERT INTO remote_collections VALUES ($path, $token, $exclusions)
+            ON CONFLICT(path) DO UPDATE SET path = excluded.path, token = excluded.token, exclusions = excluded.exclusions;
+            """;
+        foreach (var (path, token) in listing.Tokens)
+        {
+            if (previous is not null && previous.Tokens.TryGetValue(path, out var old) && old == token)
+                continue;
+            command.Parameters.Clear();
+            command.Parameters.AddWithValue("$path", path);
+            command.Parameters.AddWithValue("$token", (object?)token ?? DBNull.Value);
+            command.Parameters.AddWithValue("$exclusions",
+                path.Length == 0 ? RemoteListingVersion + exclusions : DBNull.Value);
+            command.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
     public Dictionary<string, SyncedFile> ReadFiles()

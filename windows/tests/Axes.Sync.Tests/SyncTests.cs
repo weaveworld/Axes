@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
+using Microsoft.Data.Sqlite;
 
 namespace Axes.Sync.Tests;
 
@@ -436,6 +438,353 @@ public sealed class SyncTests : IAsyncLifetime
         Assert.Single(engine.State.ReadPending());
         server.DuringGet = null;
         Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+    }
+
+    [Fact]
+    public async Task SyncTokensSurviveRestartAndDetectChangesInsideUnchangedFolders()
+    {
+        server.Directories["nested"] = 0;
+        server.Files["root.txt"] = new ServerFile("root");
+        server.Files["nested/file.txt"] = new ServerFile("first");
+        Assert.Equal(2, (await engine.SyncOnceAsync()).Downloaded);
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.Requests.Clear();
+
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal(2, server.Requests.Count(r => r.StartsWith("REPORT ")));
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PROPFIND ") || r.StartsWith("GET "));
+
+        server.Files["nested/file.txt"] = new ServerFile("second");
+        server.Files.TryRemove("root.txt", out _);
+        File.WriteAllText(Path.Combine(localFolder, "upload.txt"), "upload");
+        var result = await engine.SyncOnceAsync();
+        Assert.Equal(new SyncResult(1, 1, 1, 0, 0), result);
+        Assert.Equal("second", File.ReadAllText(Path.Combine(localFolder, "nested", "file.txt")));
+        Assert.False(File.Exists(Path.Combine(localFolder, "root.txt")));
+        Assert.Equal("upload", server.Files["upload.txt"].Content);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IncrementalCaseCollisionsCannotReplaceCachedFiles(bool paged)
+    {
+        server.Files["A.txt"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        server.Files["a.txt"] = new ServerFile("different remote file");
+        server.Files["z.txt"] = new ServerFile("unrelated");
+        if (paged)
+            server.ReportPageSize = 1;
+
+        await Assert.ThrowsAsync<IOException>(() => engine.SyncOnceAsync());
+        Assert.Equal("original", File.ReadAllText(Path.Combine(localFolder, "A.txt")));
+        Assert.False(File.Exists(Path.Combine(localFolder, "z.txt")));
+        server.Files.TryRemove("a.txt", out _);
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(localFolder, "A.txt")));
+    }
+
+    [Fact]
+    public async Task ADeletionForAnUnknownCaseVariantCannotDeleteACachedFile()
+    {
+        XNamespace dav = "DAV:";
+        server.Files["A.txt"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        server.AlterReport = (document, _) => document.Root!.Add(new XElement(dav + "response",
+            new XElement(dav + "href", "/dav/a.txt"),
+            new XElement(dav + "status", "HTTP/1.1 404 Not Found")));
+
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("original", File.ReadAllText(Path.Combine(localFolder, "A.txt")));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.AlterReport = null;
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("original", File.ReadAllText(Path.Combine(localFolder, "A.txt")));
+    }
+
+    [Fact]
+    public async Task SyncDiscoveryDoesNotRequireAnUnboundedFullListing()
+    {
+        server.FailFullListing = true;
+        server.ReportPageSize = 1;
+        server.Files["a.txt"] = new ServerFile("first");
+        server.Files["b.txt"] = new ServerFile("second");
+
+        Assert.Equal(2, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("first", File.ReadAllText(Path.Combine(localFolder, "a.txt")));
+        Assert.Equal("second", File.ReadAllText(Path.Combine(localFolder, "b.txt")));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.Requests.Clear();
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PROPFIND "));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(405)]
+    [InlineData(501)]
+    public async Task PlainOrUnsupportedServersFallBackToCompleteListings(int reportError)
+    {
+        server.SupportsSync = reportError != 0;
+        server.ReportError = reportError;
+        server.Files["file.txt"] = new ServerFile("first");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        server.Files["file.txt"] = new ServerFile("second");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("second", File.ReadAllText(Path.Combine(localFolder, "file.txt")));
+        server.Files.TryRemove("file.txt", out _);
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Deleted);
+        Assert.False(File.Exists(Path.Combine(localFolder, "file.txt")));
+    }
+
+    [Fact]
+    public async Task AnExpiredTokenRebuildsTheCollectionWithoutKeepingDeletedEntries()
+    {
+        server.Files["gone.txt"] = new ServerFile("gone");
+        await engine.SyncOnceAsync();
+        server.Files.Clear();
+        server.Files["new.txt"] = new ServerFile("new");
+        server.ExpireToken = true;
+        server.Requests.Clear();
+
+        Assert.Equal(new SyncResult(0, 1, 1, 0, 0), await engine.SyncOnceAsync());
+        Assert.False(File.Exists(Path.Combine(localFolder, "gone.txt")));
+        Assert.Equal("new", File.ReadAllText(Path.Combine(localFolder, "new.txt")));
+        Assert.Equal(2, server.Requests.Count(r => r.StartsWith("REPORT ")));
+    }
+
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    [InlineData(503)]
+    public async Task ReportErrorsDoNotFallBackOrRemoveLocalFiles(int status)
+    {
+        server.Files["file.txt"] = new ServerFile("keep");
+        await engine.SyncOnceAsync();
+        server.Files.Clear();
+        server.ReportError = status;
+        server.Requests.Clear();
+
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
+        Assert.Equal(status, (int)error.StatusCode!);
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(localFolder, "file.txt")));
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PROPFIND "));
+        server.ReportError = 0;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Deleted);
+    }
+
+    [Fact]
+    public async Task RenamedAndRemovedCollectionsDiscardTheirPreviousCachedDescendants()
+    {
+        server.Directories["old"] = 0;
+        server.Files["old/file.txt"] = new ServerFile("content");
+        await engine.SyncOnceAsync();
+        server.Directories.TryRemove("old", out _);
+        server.Directories["new"] = 0;
+        server.Files.TryRemove("old/file.txt", out var moved);
+        server.Files["new/file.txt"] = moved!;
+
+        Assert.Equal(new SyncResult(0, 1, 1, 0, 0), await engine.SyncOnceAsync());
+        Assert.False(File.Exists(Path.Combine(localFolder, "old", "file.txt")));
+        Assert.Equal("content", File.ReadAllText(Path.Combine(localFolder, "new", "file.txt")));
+        server.Requests.Clear();
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.DoesNotContain(server.Requests, r => r.EndsWith(" old") || r.StartsWith("PROPFIND "));
+        server.Directories.TryRemove("new", out _);
+        server.Files.Clear();
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Deleted);
+        Assert.False(File.Exists(Path.Combine(localFolder, "new", "file.txt")));
+    }
+
+    [Fact]
+    public async Task PagedReportsAccumulateFullSnapshotsAndIncrementalChanges()
+    {
+        server.ReportPageSize = 1;
+        foreach (var name in new[] { "a.txt", "b.txt", "c.txt" })
+            server.Files[name] = new ServerFile(name);
+        Assert.Equal(3, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal(3, server.Requests.Count(r => r.StartsWith("REPORT ")));
+        server.Files["a.txt"] = new ServerFile("changed");
+        server.Files.TryRemove("b.txt", out _);
+        server.Files["d.txt"] = new ServerFile("added");
+        server.Requests.Clear();
+
+        Assert.Equal(new SyncResult(0, 2, 1, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("changed", File.ReadAllText(Path.Combine(localFolder, "a.txt")));
+        Assert.False(File.Exists(Path.Combine(localFolder, "b.txt")));
+        Assert.Equal("c.txt", File.ReadAllText(Path.Combine(localFolder, "c.txt")));
+        Assert.Equal("added", File.ReadAllText(Path.Combine(localFolder, "d.txt")));
+        Assert.Equal(3, server.Requests.Count(r => r.StartsWith("REPORT ")));
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PROPFIND "));
+    }
+
+    [Fact]
+    public async Task AFailedChildReportCannotAdvanceAnyPartOfTheCachedTree()
+    {
+        server.Directories["nested"] = 0;
+        server.Files["root.txt"] = new ServerFile("old root");
+        server.Files["nested/file.txt"] = new ServerFile("old nested");
+        await engine.SyncOnceAsync();
+        server.Files["root.txt"] = new ServerFile("new root");
+        server.Files["nested/file.txt"] = new ServerFile("new nested");
+        server.FailListingPath = "nested";
+        await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
+        Assert.Equal("old root", File.ReadAllText(Path.Combine(localFolder, "root.txt")));
+        Assert.Equal("old nested", File.ReadAllText(Path.Combine(localFolder, "nested", "file.txt")));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.FailListingPath = null;
+
+        Assert.Equal(2, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("new root", File.ReadAllText(Path.Combine(localFolder, "root.txt")));
+        Assert.Equal("new nested", File.ReadAllText(Path.Combine(localFolder, "nested", "file.txt")));
+    }
+
+    [Fact]
+    public async Task CachedChangesAreReplayedAfterRestartEvenWhenTheNextReportIsEmpty()
+    {
+        server.Files["file.txt"] = new ServerFile("first");
+        await engine.SyncOnceAsync();
+        server.Files["file.txt"] = new ServerFile("second");
+        server.FailGetPath = "file.txt";
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal("first", File.ReadAllText(Path.Combine(localFolder, "file.txt")));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.FailGetPath = null;
+        server.Requests.Clear();
+
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("second", File.ReadAllText(Path.Combine(localFolder, "file.txt")));
+        Assert.Single(server.Requests, r => r.StartsWith("REPORT "));
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PROPFIND "));
+    }
+
+    [Fact]
+    public async Task ExclusionChangesInvalidateTheFilteredRemoteSnapshot()
+    {
+        server.Directories["nested"] = 0;
+        server.Files["nested/file.txt"] = new ServerFile("first");
+        await engine.SyncOnceAsync();
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root), ["nested"]);
+        server.Files["nested/file.txt"] = new ServerFile("second");
+        Assert.Equal(0, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("first", File.ReadAllText(Path.Combine(localFolder, "nested", "file.txt")));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("second", File.ReadAllText(Path.Combine(localFolder, "nested", "file.txt")));
+    }
+
+    [Theory]
+    [InlineData("missing token")]
+    [InlineData("unsafe href")]
+    [InlineData("resource error")]
+    [InlineData("stalled page")]
+    [InlineData("cyclic pages")]
+    public async Task InvalidReportsKeepThePreviousSnapshotAndLocalFiles(string failure)
+    {
+        XNamespace dav = "DAV:";
+        server.Files["keep.txt"] = new ServerFile("keep");
+        await engine.SyncOnceAsync();
+        server.Files.TryRemove("keep.txt", out _);
+        server.Files["new.txt"] = new ServerFile("new");
+        if (failure is "stalled page" or "cyclic pages")
+            server.ReportPageSize = 1;
+        string? firstToken = null;
+        server.AlterReport = (document, requestedToken) =>
+        {
+            if (failure == "missing token")
+                document.Root!.Element(dav + "sync-token")!.Remove();
+            else if (failure == "stalled page")
+                document.Root!.Element(dav + "sync-token")!.Value = requestedToken;
+            else if (failure == "cyclic pages")
+            {
+                if (firstToken is null)
+                    firstToken = requestedToken;
+                else
+                {
+                    document.Root!.Element(dav + "sync-token")!.Value = firstToken;
+                    document.Root.Add(new XElement(dav + "response", new XElement(dav + "href", "/dav/"),
+                        new XElement(dav + "status", "HTTP/1.1 507 Insufficient Storage"),
+                        new XElement(dav + "error", new XElement(dav + "number-of-matches-within-limits"))));
+                }
+            }
+            else
+                document.Root!.Add(new XElement(dav + "response",
+                    new XElement(dav + "href", failure == "unsafe href" ? "/dav/../escape.txt" : "/dav/error.txt"),
+                    new XElement(dav + "status", failure == "unsafe href" ?
+                        "HTTP/1.1 404 Not Found" : "HTTP/1.1 500 Internal Server Error")));
+        };
+        await Assert.ThrowsAsync<IOException>(() => engine.SyncOnceAsync());
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(localFolder, "keep.txt")));
+        Assert.False(File.Exists(Path.Combine(localFolder, "new.txt")));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.AlterReport = null;
+
+        Assert.Equal(new SyncResult(0, 1, 1, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("new", File.ReadAllText(Path.Combine(localFolder, "new.txt")));
+        Assert.False(File.Exists(Path.Combine(localFolder, "keep.txt")));
+    }
+
+    [Fact]
+    public async Task ExistingBaselinesUpgradeWithoutReuploadingFiles()
+    {
+        server.Files["file.txt"] = new ServerFile("existing");
+        await engine.SyncOnceAsync();
+        engine.Dispose();
+        using (var database = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(localFolder, ".axes-sync", "state.db"), Pooling = false
+        }.ToString()))
+        {
+            database.Open();
+            using var command = database.CreateCommand();
+            command.CommandText = "DROP TABLE remote_collections; DROP TABLE remote_entries;";
+            command.ExecuteNonQuery();
+        }
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.Requests.Clear();
+
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PUT ") || r.StartsWith("GET "));
+        Assert.Equal("existing", File.ReadAllText(Path.Combine(localFolder, "file.txt")));
+    }
+
+    [Fact]
+    public async Task OlderIncompleteCachesAreRebuiltWithoutDeletingLocalFiles()
+    {
+        server.Files["A.txt"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        engine.Dispose();
+        using (var database = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(localFolder, ".axes-sync", "state.db"), Pooling = false
+        }.ToString()))
+        {
+            database.Open();
+            database.CreateCollation("PATH", StringComparer.OrdinalIgnoreCase.Compare);
+            using var command = database.CreateCommand();
+            command.CommandText = """
+                DELETE FROM remote_entries;
+                UPDATE remote_collections SET exclusions = substr(exclusions, instr(exclusions, char(10)) + 1)
+                    WHERE path = '';
+                """;
+            command.ExecuteNonQuery();
+        }
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.Requests.Clear();
+
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("original", File.ReadAllText(Path.Combine(localFolder, "A.txt")));
+        Assert.DoesNotContain(server.Requests, r => r.StartsWith("PUT ") || r.StartsWith("GET "));
+        Assert.Contains("PROPFIND ", server.Requests);
     }
 
     [Fact]
