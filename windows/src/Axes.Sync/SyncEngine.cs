@@ -164,7 +164,10 @@ public sealed class SyncEngine : IDisposable
             Dictionary<string, RemoteEntry> remoteEntries;
             try
             {
-                remoteEntries = await remote.ListAsync(excluded, cancellationToken);
+                var previousListing = State.ReadRemoteListing(excluded.ToString());
+                var listing = await remote.ListAsync(excluded, cancellationToken, previousListing);
+                State.SaveRemoteListing(listing, excluded.ToString(), previousListing);
+                remoteEntries = listing.Entries;
             }
             catch (Exception error) when (!cancellationToken.IsCancellationRequested)
             {

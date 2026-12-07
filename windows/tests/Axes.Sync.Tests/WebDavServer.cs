@@ -12,6 +12,7 @@ internal sealed record ServerFile(string Content)
 {
     public string ETag { get; } = $"\"{Guid.NewGuid():N}\"";
 }
+internal sealed record ServerEntry(bool IsDirectory, string? ETag, long? Length);
 
 // Test-only loopback server: exercises real HTTP, XML, conditional requests and dropped connections.
 internal sealed class WebDavServer : IAsyncDisposable
@@ -21,6 +22,13 @@ internal sealed class WebDavServer : IAsyncDisposable
     public ConcurrentDictionary<string, ServerFile> Files { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, byte> Directories { get; } = new(StringComparer.Ordinal);
     public ConcurrentQueue<string> Requests { get; } = [];
+    public bool SupportsSync { get; set; } = true;
+    public bool ExpireToken { get; set; }
+    public int ReportError { get; set; }
+    public int ReportPageSize { get; set; } = int.MaxValue;
+    public bool FailFullListing { get; set; }
+    public Action<XDocument, string>? AlterReport { get; set; }
+    private readonly ConcurrentDictionary<string, (string Folder, Dictionary<string, ServerEntry> Entries)> snapshots = [];
     public bool FailListing { get; set; }
     public bool FailPut { get; set; }
     public bool DropPutResponse { get; set; }
@@ -55,9 +63,14 @@ internal sealed class WebDavServer : IAsyncDisposable
                 context.Response.StatusCode = 401;
                 return;
             }
-            if (method == "PROPFIND")
+            if (method is "PROPFIND" or "REPORT")
             {
                 DuringListing?.Invoke();
+                if (method == "PROPFIND" && context.Request.Headers["Depth"] == "1" && FailFullListing)
+                {
+                    context.Response.StatusCode = 507;
+                    return;
+                }
                 if (FailListing || FailListingPath == path || !Directories.ContainsKey(path))
                 {
                     context.Response.StatusCode = FailListing || FailListingPath == path ? 503 : 404;
@@ -71,8 +84,65 @@ internal sealed class WebDavServer : IAsyncDisposable
                     .Concat(Files.Where(p => p.Key.StartsWith(prefix, StringComparison.Ordinal) &&
                         !p.Key[prefix.Length..].Contains('/'))
                         .Select(p => (Path: p.Key, Directory: false,
-                            ETag: OmitETags ? null : (WeakETags ? "W/" : "") + p.Value.ETag)))
-                    .Prepend((Path: path, Directory: true, ETag: (string?)null));
+                            ETag: OmitETags ? null : (WeakETags ? "W/" : "") + p.Value.ETag))).ToList();
+                var requestedToken = "";
+                string? nextToken = null;
+                var more = false;
+                var removed = Array.Empty<string>();
+                if (method == "REPORT")
+                {
+                    if (!SupportsSync || ReportError != 0)
+                    {
+                        context.Response.StatusCode = ReportError == 0 ? 405 : ReportError;
+                        return;
+                    }
+                    var query = await XDocument.LoadAsync(context.Request.Body, LoadOptions.None,
+                        context.RequestAborted);
+                    if (query.Root?.Name != dav + "sync-collection" ||
+                        query.Root.Element(dav + "sync-level")?.Value != "1" || context.Request.Headers["Depth"] != "0")
+                    {
+                        context.Response.StatusCode = 400;
+                        return;
+                    }
+                    requestedToken = query.Root.Element(dav + "sync-token")!.Value;
+                    var old = new Dictionary<string, ServerEntry>(StringComparer.Ordinal);
+                    if (requestedToken.Length > 0)
+                    {
+                        if (ExpireToken || !snapshots.TryGetValue(requestedToken, out var saved) || saved.Folder != path)
+                        {
+                            ExpireToken = false;
+                            context.Response.StatusCode = 403;
+                            context.Response.ContentType = "application/xml";
+                            await context.Response.WriteAsync(new XElement(dav + "error",
+                                new XElement(dav + "valid-sync-token")).ToString());
+                            return;
+                        }
+                        old = new Dictionary<string, ServerEntry>(saved.Entries, StringComparer.Ordinal);
+                    }
+                    var current = children.ToDictionary(c => c.Path, c => new ServerEntry(c.Directory, c.ETag,
+                        c.Directory ? null : Encoding.UTF8.GetByteCount(Files[c.Path].Content)), StringComparer.Ordinal);
+                    var changes = current.Keys.Union(old.Keys).Where(p =>
+                        !current.TryGetValue(p, out var value) || old.GetValueOrDefault(p) != value)
+                        .OrderBy(p => p, StringComparer.Ordinal).ToArray();
+                    var page = changes.Take(ReportPageSize).ToArray();
+                    more = changes.Length > page.Length;
+                    removed = page.Where(p => !current.ContainsKey(p)).ToArray();
+                    children = children.Where(c => page.Contains(c.Path, StringComparer.Ordinal)).ToList();
+                    foreach (var changed in page)
+                        if (current.TryGetValue(changed, out var value))
+                            old[changed] = value;
+                        else
+                            old.Remove(changed);
+                    nextToken = requestedToken.Length > 0 && changes.Length == 0 ? requestedToken :
+                        "urn:test:sync:" + Guid.NewGuid().ToString("N");
+                    snapshots[nextToken] = (path, old);
+                }
+                else
+                {
+                    if (context.Request.Headers["Depth"] == "0")
+                        children.Clear();
+                    children.Insert(0, (path, true, null));
+                }
                 var document = new XDocument(new XElement(dav + "multistatus",
                     children.Select(child => new XElement(dav + "response",
                         new XElement(dav + "href", "/dav/" + string.Join('/', child.Path.Split('/')
@@ -81,10 +151,28 @@ internal sealed class WebDavServer : IAsyncDisposable
                         new XElement(dav + "propstat", new XElement(dav + "prop",
                             child.Directory || !OmitFileResourceType ? new XElement(dav + "resourcetype",
                                 child.Directory ? new XElement(dav + "collection") : null) : null,
+                            child.Directory && SupportsSync ? new XElement(dav + "supported-report-set",
+                                new XElement(dav + "supported-report",
+                                    new XElement(dav + "report", new XElement(dav + "sync-collection")))) : null,
                             child.Directory ? null : new XElement(dav + "getcontentlength",
                                 Encoding.UTF8.GetByteCount(Files[child.Path].Content)),
                             child.ETag is null ? null : new XElement(dav + "getetag", child.ETag)),
                             new XElement(dav + "status", "HTTP/1.1 200 OK"))))));
+                foreach (var deleted in removed)
+                    document.Root!.Add(new XElement(dav + "response", new XElement(dav + "href",
+                        "/dav/" + string.Join('/', deleted.Split('/').Select(Uri.EscapeDataString))),
+                        new XElement(dav + "status", "HTTP/1.1 404 Not Found")));
+                if (method == "REPORT")
+                {
+                    if (more)
+                        document.Root!.Add(new XElement(dav + "response", new XElement(dav + "href",
+                            "/dav/" + (path.Length == 0 ? "" : string.Join('/', path.Split('/')
+                                .Select(Uri.EscapeDataString)) + '/')),
+                            new XElement(dav + "status", "HTTP/1.1 507 Insufficient Storage"),
+                            new XElement(dav + "error", new XElement(dav + "number-of-matches-within-limits"))));
+                    document.Root!.Add(new XElement(dav + "sync-token", nextToken));
+                    AlterReport?.Invoke(document, requestedToken);
+                }
                 if (AdditionalHref is not null && path.Length == 0)
                     document.Root!.Add(new XElement(dav + "response",
                         new XElement(dav + "href", AdditionalHref),
