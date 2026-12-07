@@ -2,7 +2,8 @@ param([string]$Iscc)
 
 $ErrorActionPreference = 'Stop'
 $windows = Split-Path $PSScriptRoot -Parent
-$version = ([xml](Get-Content -LiteralPath (Join-Path $windows 'Directory.Build.props') -Raw)).Project.PropertyGroup.Version
+$properties = ([xml](Get-Content -LiteralPath (Join-Path $windows 'Directory.Build.props') -Raw)).Project.PropertyGroup
+$version = $properties.Version
 if (!$Iscc) {
     $Iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
@@ -46,7 +47,8 @@ foreach ($library in $dependencies.libraries.PSObject.Properties) {
         Copy-Item -LiteralPath $notice.FullName -Destination $destination
     }
 }
-& $Iscc /Q "/DAppVersion=$version" "/DPublishDir=$publish" "/DOutputDir=$output" (Join-Path $PSScriptRoot 'Axes.iss')
+& $Iscc /Q "/DAppVersion=$version" "/DAppFileVersion=$($properties.FileVersion)" `
+    "/DPublishDir=$publish" "/DOutputDir=$output" (Join-Path $PSScriptRoot 'Axes.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
 $installer = Join-Path $output "Axes-Setup-$version-x64.exe"
 [IO.File]::WriteAllText($installer + '.sha256',

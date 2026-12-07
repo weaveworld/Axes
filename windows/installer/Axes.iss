@@ -1,6 +1,9 @@
 #ifndef AppVersion
   #error AppVersion must be supplied by build.ps1.
 #endif
+#ifndef AppFileVersion
+  #error AppFileVersion must be supplied by build.ps1.
+#endif
 #ifndef PublishDir
   #error PublishDir must be supplied by build.ps1.
 #endif
@@ -12,6 +15,10 @@
 AppId=Axes
 AppName=Axes
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppFileVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductVersion={#AppFileVersion}
+VersionInfoProductTextVersion={#AppVersion}
 AppPublisher=Axes contributors
 AppPublisherURL=https://github.com/weaveworld/Axes
 DefaultDirName={localappdata}\Programs\Axes

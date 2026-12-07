@@ -8,3 +8,11 @@ syncsettings.local.json
 .env
 .env.*
 !.env.example
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/local.properties
+android/**/build/
+android/artifacts/
+android/**/*.jks
+android/**/*.keystore
