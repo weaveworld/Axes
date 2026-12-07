@@ -1,0 +1,363 @@
+package org.weaveworld.axes
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.room.Room
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+@RunWith(AndroidJUnit4::class)
+class RepositoryTest {
+    private lateinit var context: Context
+    private lateinit var database: AxesDatabase
+    private lateinit var repository: Repository
+    private lateinit var server: MockWebServer
+    private lateinit var connectionId: String
+    private val files = ConcurrentHashMap<String, Pair<String, String>>()
+    private val requests = mutableListOf<String>()
+    @Volatile private var failDownloads = false
+
+    @Before fun start() = runBlocking(Dispatchers.IO) {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val folder = File(app.cacheDir, "repository-test-${UUID.randomUUID()}").apply { mkdirs() }
+        context = object : ContextWrapper(app) { override fun getFilesDir(): File = folder }
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(folder, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl!!.pathSegments.filter(String::isNotEmpty).joinToString("/")
+                synchronized(requests) { requests.add("${request.method} $path") }
+                val current = files[path]
+                return when (request.method) {
+                    "PROPFIND" -> {
+                        if (request.getHeader("Depth") == "0") {
+                            if (path.isEmpty()) MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d='DAV:'/>")
+                            else if (current == null) MockResponse().setResponseCode(404)
+                            else listing(listOf(path))
+                        } else listing(files.keys.toList())
+                    }
+                    "GET" -> if (failDownloads) MockResponse().setResponseCode(503)
+                        else if (current == null) MockResponse().setResponseCode(404)
+                        else MockResponse().setHeader("ETag", current.second).setBody(current.first)
+                    "PUT" -> {
+                        val precondition = request.getHeader("If-Match")
+                        if (precondition != null && precondition != current?.second || request.getHeader("If-None-Match") == "*" && current != null)
+                            MockResponse().setResponseCode(412)
+                        else {
+                            val body = request.body.readUtf8()
+                            val etag = "\"${UUID.randomUUID()}\""
+                            files[path] = body to etag
+                            MockResponse().setResponseCode(201).setHeader("ETag", etag)
+                        }
+                    }
+                    "DELETE" -> if (current == null) MockResponse().setResponseCode(404)
+                        else if (current.second != request.getHeader("If-Match")) MockResponse().setResponseCode(412)
+                        else { files.remove(path); MockResponse().setResponseCode(204) }
+                    "MOVE" -> {
+                        if (current?.second != request.getHeader("If-Match")) MockResponse().setResponseCode(412)
+                        else {
+                            files.remove(path)
+                            val destination = okhttp3.HttpUrl.Companion.run { request.getHeader("Destination")!!.toHttpUrl() }.pathSegments.joinToString("/")
+                            files[destination] = current!!; MockResponse().setResponseCode(201)
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(405)
+                }
+            }
+        }
+        server.start()
+        connectionId = repository.addConnection("Test", server.url("/").toString(), "", "")
+    }
+
+    @After fun stop() {
+        server.shutdown(); database.close()
+        // This is the dedicated test directory created above, never the application's real content directory.
+        context.filesDir.deleteRecursively()
+    }
+
+    private fun listing(paths: List<String>): MockResponse = MockResponse().setResponseCode(207).setBody(
+        "<d:multistatus xmlns:d='DAV:'>" + paths.joinToString("") { path ->
+            val file = files[path]!!
+            val href = server.url("/").newBuilder().addPathSegment(path).build().encodedPath
+            """<d:response><d:href>$href</d:href><d:propstat><d:prop><d:resourcetype/>
+                <d:getetag>${file.second.replace("\"", "&quot;")}</d:getetag><d:getcontentlength>${file.first.toByteArray().size}</d:getcontentlength>
+                </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
+        } + "</d:multistatus>")
+
+    @Test fun uploadDownloadPinEvictRenameAndDelete() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("first") }
+        val id = repository.importFile(connectionId, "", "file.txt", source)
+        assertTrue(database.dao().document(id)!!.dirty)
+        assertTrue(repository.sync()); assertEquals("first", files["file.txt"]!!.first)
+        repository.pin(id, true); repository.sync(); assertTrue(database.dao().document(id)!!.pinned)
+        repository.free(id); assertFalse(database.dao().document(id)!!.cached); assertTrue(files.containsKey("file.txt"))
+        assertEquals("first", repository.cachedFile(id).readText())
+        repository.rename(id, "renamed.txt"); repository.sync(); assertTrue(files.containsKey("renamed.txt"))
+        repository.delete(id); repository.sync(); assertNull(database.dao().document(id)); assertFalse(files.containsKey("renamed.txt"))
+    }
+
+    @Test fun cacheDisappearanceNeverQueuesRemoteDeletion() = runBlocking(Dispatchers.IO) {
+        files["remote.txt"] = "remote" to "\"one\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "remote.txt")!!
+        repository.cachedFile(document.id)
+        File(context.filesDir, "content/${document.id}").delete()
+        assertTrue(repository.sync()); assertTrue(files.containsKey("remote.txt"))
+        assertTrue(synchronized(requests) { requests.none { it.startsWith("DELETE") } })
+        assertEquals("remote", repository.cachedFile(document.id).readText())
+    }
+
+    @Test fun durablePayloadRepairsInterruptedCacheReplacement() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("queued bytes") }
+        val id = repository.importFile(connectionId, "", "queued.txt", source)
+        File(context.filesDir, "content/$id").writeText("old cache")
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals("queued bytes", repository.cachedFile(id).readText())
+        File(context.filesDir, "content/$id").writeText("old cache")
+        assertTrue(repository.sync())
+        assertEquals("queued bytes", files["queued.txt"]!!.first)
+        assertEquals("queued bytes", repository.cachedFile(id).readText())
+    }
+
+    @Test fun concurrentRemoteEditPreservesBothVersions() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        val edit = repository.beginEdit(document.id, false)
+        edit.file.writeText("local edit"); repository.finishEdit(edit)
+        files["note.txt"] = "remote edit" to "\"changed\""
+        repository.sync(); repository.sync()
+        assertEquals("remote edit", files["note.txt"]!!.first)
+        assertTrue(files.entries.any { it.key.contains("conflict") && it.value.first == "local edit" })
+        assertEquals("remote edit", repository.cachedFile(document.id).readText())
+    }
+
+    @Test fun restartRecoversInterruptedEditorAndPendingUpload() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        val edit = repository.beginEdit(document.id, false)
+        edit.file.writeText("recovered")
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertTrue(repository.sync()); assertEquals("recovered", files["note.txt"]!!.first)
+        val source = File(context.filesDir, "source").apply { writeText("queued") }
+        repository.importFile(connectionId, "", "queued.txt", source)
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertTrue(repository.sync()); assertEquals("queued", files["queued.txt"]!!.first)
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun remoteDeletionRetainsCachedCopy() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "keep me" to "\"one\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        repository.cachedFile(document.id); files.remove("note.txt"); repository.sync()
+        assertFalse(database.dao().document(document.id)!!.remote)
+        assertEquals("keep me", repository.cachedFile(document.id).readText())
+    }
+
+    @Test fun changedRemoteVersionBlocksQueuedDelete() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        repository.delete(document.id)
+        files["note.txt"] = "new" to "\"new\""
+        assertFalse(repository.sync()); assertEquals("new", files["note.txt"]!!.first)
+        assertNotNull(database.dao().operations(connectionId).single().error)
+    }
+
+    @Test fun secondEditorAndDeletionAreBlockedUntilEditorCloses() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        val edit = repository.beginEdit(document.id, false)
+        try { repository.beginEdit(document.id, false); fail("Expected an exclusive editor") } catch (_: IllegalArgumentException) { }
+        try { repository.delete(document.id); fail("Expected editing guard") } catch (_: IllegalArgumentException) { }
+        repository.finishEdit(edit)
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun stalePinnedCopyWorksOfflineButDoesNotReportSuccessfulSync() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        repository.cachedFile(document.id); repository.pin(document.id, true)
+        files["note.txt"] = "new" to "\"new\""
+        repository.refresh(connectionId, ""); failDownloads = true
+        assertEquals("base", repository.cachedFile(document.id).readText())
+        assertTrue(database.dao().document(document.id)!!.stale)
+        assertFalse(repository.sync())
+        failDownloads = false
+        assertTrue(repository.sync()); assertEquals("new", repository.cachedFile(document.id).readText())
+    }
+
+    @Test fun failedDeleteCanBeCancelledAndPendingDeleteCannotBeEdited() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        repository.delete(document.id)
+        try { repository.beginEdit(document.id, false); fail("Expected pending delete guard") } catch (_: IllegalArgumentException) { }
+        files["note.txt"] = "new" to "\"new\""
+        assertFalse(repository.sync())
+        repository.discardPending(document.id)
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+        assertTrue(repository.sync()); assertEquals("new", files["note.txt"]!!.first)
+        repository.updateConnection(connectionId, "Renamed connection", "", "")
+        assertEquals("Renamed connection", database.dao().connection(connectionId)!!.name)
+    }
+
+    @Test fun credentialsAreEncryptedAndReadableAfterRecreation() {
+        val vault = CredentialVault(context)
+        val id = UUID.randomUUID().toString()
+        try {
+            vault.save(id, "private-password")
+            assertEquals("private-password", CredentialVault(context).password(id))
+            assertFalse(context.getSharedPreferences("credentials", Context.MODE_PRIVATE).getString(id, "")!!.contains("private-password"))
+        } finally { vault.remove(id) }
+    }
+
+    @Test fun folderQueriesPreserveCaseAndLiteralUnicodeNames() = runBlocking(Dispatchers.IO) {
+        val paths = listOf("Root.txt", "Folder", "Folder/a.txt", "Folder/Sub", "Folder/Sub/deep.txt",
+            "folder/other.txt", "FolderX/other.txt", "🗂%_", "🗂%_/literal.txt", "🗂XX/other.txt")
+        paths.forEach { path -> database.dao().put(Document(UUID.randomUUID().toString(), connectionId, path,
+            directory = path in listOf("Folder", "Folder/Sub", "🗂%_"), cached = path.endsWith("a.txt"))) }
+        assertEquals(setOf("Root.txt", "Folder", "🗂%_"), database.dao().children(connectionId, "").map { it.path }.toSet())
+        assertEquals(setOf("Folder/a.txt", "Folder/Sub"), database.dao().children(connectionId, "Folder/").map { it.path }.toSet())
+        assertEquals(setOf("🗂%_/literal.txt"), database.dao().children(connectionId, "🗂%_/").map { it.path }.toSet())
+        assertEquals(setOf("Folder", "Folder/a.txt", "Folder/Sub", "Folder/Sub/deep.txt"),
+            database.dao().subtree(connectionId, "Folder").map { it.path }.toSet())
+        assertEquals(listOf("Folder/a.txt"), database.dao().observeOffline(connectionId).first().map { it.path })
+        assertTrue(database.dao().children("another-connection", "").isEmpty())
+    }
+
+    @Test fun cachedReadsAndPauseDoNotWaitForDownload() = runBlocking(Dispatchers.IO) {
+        files["cached.txt"] = "available" to "\"cached\""
+        files["0-slow.txt"] = "slow download" to "\"slow\""
+        files["1-next.txt"] = "next download" to "\"next\""
+        repository.refresh(connectionId, "")
+        val cached = database.dao().documentAt(connectionId, "cached.txt")!!
+        val slow = database.dao().documentAt(connectionId, "0-slow.txt")!!
+        val next = database.dao().documentAt(connectionId, "1-next.txt")!!
+        repository.cachedFile(cached.id)
+        repository.pin(slow.id, true); repository.pin(next.id, true)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "GET" && request.path == "/0-slow.txt") {
+                    started.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "Test download was not released" }
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertEquals("available", withTimeout(1_500) { repository.cachedFile(cached.id) }.readText())
+            withTimeout(1_500) { repository.pause(connectionId) }
+            assertTrue(database.dao().connection(connectionId)!!.paused)
+            assertFalse(syncing.isCompleted)
+            release.countDown()
+            assertTrue(withTimeout(5_000) { syncing.await() })
+            assertTrue(database.dao().document(slow.id)!!.cached)
+            assertFalse(database.dao().document(next.id)!!.cached)
+            assertTrue(synchronized(requests) { requests.none { it == "GET 1-next.txt" } })
+            repository.pause(connectionId)
+            assertTrue(repository.sync())
+            assertEquals("next download", repository.cachedFile(next.id).readText())
+        } finally { release.countDown(); syncing.await() }
+    }
+
+    @Test fun pausingLastDownloadDoesNotGetOverwrittenBySyncCompletion() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "original" to "\"original\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.txt")!!
+        repository.pin(document.id, true)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "GET") {
+                    started.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "Test download was not released" }
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            withTimeout(1_500) { repository.pause(connectionId) }
+            release.countDown()
+            assertTrue(withTimeout(5_000) { syncing.await() })
+            assertTrue(database.dao().connection(connectionId)!!.paused)
+            assertEquals(0L, database.dao().connection(connectionId)!!.lastSync)
+            assertNull(repository.busy.value)
+        } finally { release.countDown(); syncing.await() }
+    }
+
+    @Test fun newerQueuedRevisionSurvivesEditsBetweenSyncSteps() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("queued") }
+        repository.importFile(connectionId, "", "a.txt", source)
+        repository.importFile(connectionId, "", "b.txt", source)
+        val operations = database.dao().operations(connectionId)
+        val edited = operations[1]
+        val lease = repository.beginEdit(edited.documentId, false)
+        lease.file.writeText("newer local edit")
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT" && request.path == "/${operations[0].path}") {
+                    started.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "Test upload was not released" }
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            val readAt = withTimeout(1_500) {
+                assertEquals("queued", repository.cachedFile(operations[0].documentId).readText())
+                database.dao().document(operations[0].documentId)!!.accessed
+            }
+            val saving = async(start = CoroutineStart.UNDISPATCHED) { repository.finishEdit(lease) }
+            release.countDown()
+            withTimeout(5_000) { saving.await(); syncing.await() }
+            assertTrue(repository.sync())
+            assertEquals("newer local edit", files[edited.path]!!.first)
+            assertTrue(database.dao().operations(connectionId).isEmpty())
+            assertEquals(readAt, database.dao().document(operations[0].documentId)!!.accessed)
+        } finally { release.countDown(); syncing.await() }
+    }
+}

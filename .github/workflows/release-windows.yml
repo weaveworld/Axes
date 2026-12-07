@@ -3,7 +3,7 @@ name: Windows installer
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    tags: ['@*']
 
 permissions:
   contents: write
@@ -23,7 +23,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = ([xml](Get-Content windows/Directory.Build.props -Raw)).Project.PropertyGroup.Version
-          if ($env:RELEASE_TAG -cne "v$version") { throw 'The tag must match Directory.Build.props.' }
+          if ($env:RELEASE_TAG -cne "@$version") { throw 'The tag must match Directory.Build.props.' }
       - name: Restore and test
         shell: pwsh
         run: |

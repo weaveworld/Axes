@@ -5,6 +5,9 @@
 Remote folders, within reach. Axes synchronizes local folders with generic WebDAV servers and provides
 files on demand, local caching and offline availability through Windows Explorer.
 
+The native Kotlin [Android application](android/README.md) includes an internal file browser, offline caching,
+DAV synchronization and Android document-picker integration. It is an initial development version.
+
 1. Connect multiple WebDAV servers, each with its own local folder.
 2. Open online-only files to download them; pin files or folders for offline use, or free cached space.
 3. Manage connections, synchronization, recent activity and errors from the desktop window and tray.
