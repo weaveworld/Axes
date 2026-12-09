@@ -434,10 +434,13 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
         var sequence = Interlocked.Increment(ref transferSequence);
         var task = Task.Run(async () =>
         {
-            var staging = Path.Combine(root, ".axes-sync", "cloud", Guid.NewGuid() + ".download");
+            string? staging = null;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(staging)!);
+                var stateDirectory = Path.Combine(root, ".axes-sync");
+                SyncState.CheckStorage(stateDirectory);
+                var folder = Directory.CreateDirectory(Path.Combine(stateDirectory, "cloud"));
+                staging = Path.Combine(folder.FullName, Guid.NewGuid() + ".download");
                 var downloaded = await remote.DownloadAsync(identity.Path, staging, identity.ETag, cancellation.Token);
                 if (new FileInfo(staging).Length != fileSize || downloaded.ETag is not null &&
                     identity.ETag is not null && downloaded.ETag != identity.ETag)
@@ -479,7 +482,8 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
             }
             finally
             {
-                File.Delete(staging);
+                if (staging is not null)
+                    File.Delete(staging);
                 active.TryRemove(key, out _);
                 cancellation.Dispose();
             }

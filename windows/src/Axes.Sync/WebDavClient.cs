@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -14,9 +16,51 @@ public sealed record RemoteEntry(string Path, bool IsDirectory, string? ETag,
 public sealed record DownloadedFile(string Filename, string Hash, string? ETag);
 public sealed record RemoteListing(Dictionary<string, RemoteEntry> Entries, Dictionary<string, string?> Tokens);
 
+public sealed class FileTransfer(string action, string path, long? total)
+{
+    public string Action { get; } = action;
+    public string Path { get; } = path;
+    public long? Total { get; } = total;
+    private long bytes;
+    public long Bytes => Interlocked.Read(ref bytes);
+
+    internal async Task CopyAsync(Stream source, Stream destination, CancellationToken cancellationToken)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(65536);
+        try
+        {
+            int count;
+            while ((count = await source.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+                Interlocked.Add(ref bytes, count);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+}
+
 public sealed class WebDavClient
 {
     private readonly HttpClient http;
+    // Explorer hydration can overlap a sync transfer on the same connection.
+    private readonly ConcurrentDictionary<FileTransfer, byte> transfers = new();
+    public FileTransfer? CurrentTransfer => transfers.IsEmpty ? null : transfers.Keys.FirstOrDefault();
+
+    private sealed class UploadContent(Stream source, FileTransfer transfer) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = source.Length;
+            return true;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context,
+            CancellationToken cancellationToken) => transfer.CopyAsync(source, stream, cancellationToken);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            transfer.CopyAsync(source, stream, CancellationToken.None);
+    }
     public Uri Root { get; }
     public string Account { get; }
 
@@ -28,16 +72,61 @@ public sealed class WebDavClient
     }
 
     public async Task<RemoteListing> ListAsync(Regex excluded, CancellationToken cancellationToken,
-        RemoteListing? previous = null)
+        RemoteListing? previous = null, Func<string, bool>? include = null, IReadOnlyList<string>? probe = null)
     {
         XNamespace dav = "DAV:";
         var entries = new Dictionary<string, RemoteEntry>(StringComparer.OrdinalIgnoreCase);
         var tokens = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        var folders = new Queue<string>();
+        var folders = new List<string> { "" };
         var cached = previous?.Entries.Values.ToLookup(e =>
             e.Path.Contains('/') ? e.Path[..e.Path.LastIndexOf('/')] : "", StringComparer.Ordinal);
-        folders.Enqueue("");
-        while (folders.TryDequeue(out var folderPath))
+        var options = new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken };
+        if (probe is not null && previous is not null)
+        {
+            // An idle probe can only confirm an unchanged snapshot. Any difference requires a full walk
+            // so that a rename between two collections cannot look like an isolated deletion.
+            await Parallel.ForEachAsync(probe, options, async (path, token) =>
+            {
+                var page = await ListFolderAsync(path, token);
+                var old = cached![path];
+                if (old.Count() == page.Children.Count && old.All(e => page.Children.GetValueOrDefault(e.Path) == e))
+                    lock (tokens)
+                        tokens.Add(path, page.Token);
+            });
+            if (tokens.Count == probe.Count)
+            {
+                foreach (var pair in previous.Tokens)
+                    tokens.TryAdd(pair.Key, pair.Value);
+                return new RemoteListing(previous.Entries, tokens);
+            }
+            tokens.Clear();
+        }
+        while (folders.Count != 0)
+        {
+            var next = new List<string>();
+            await Parallel.ForEachAsync(folders, options, async (folderPath, token) =>
+            {
+                var page = await ListFolderAsync(folderPath, token);
+                lock (entries)
+                {
+                    tokens.Add(folderPath, page.Token);
+                    foreach (var entry in page.Children.Values)
+                    {
+                        if (include is not null && !include(entry!.Path))
+                            continue;
+                        if (!entries.TryAdd(entry!.Path, entry))
+                            throw new IOException($"Remote names collide on Windows: {entry.Path}");
+                        if (entry.IsDirectory)
+                            next.Add(entry.Path);
+                    }
+                }
+            });
+            folders = next;
+        }
+        return new RemoteListing(entries, tokens);
+
+        async Task<(Dictionary<string, RemoteEntry?> Children, string? Token)> ListFolderAsync(
+            string folderPath, CancellationToken cancellationToken)
         {
             var folder = folderPath.Length == 0 ? Root : new Uri(Root,
                 string.Join('/', folderPath.Split('/').Select(Uri.EscapeDataString)) + '/');
@@ -125,20 +214,12 @@ public sealed class WebDavClient
                 if (!page.More)
                     break;
             }
-            tokens.Add(folderPath, token);
-            foreach (var entry in children.Values)
-            {
-                if (!entries.TryAdd(entry!.Path, entry))
-                    throw new IOException($"Remote names collide on Windows: {entry.Path}");
-                if (entry.IsDirectory)
-                    folders.Enqueue(entry.Path);
-            }
+            return (children, token);
         }
-        return new RemoteListing(entries, tokens);
     }
 
     private (Dictionary<string, RemoteEntry?> Children, bool SupportsSync, bool More, string? Token) ReadListing(
-        XDocument document, Uri folder, bool report, Regex excluded)
+        XDocument document, Uri folder, bool report, Regex? excluded)
     {
         XNamespace dav = "DAV:";
         if (document.Root?.Name != dav + "multistatus")
@@ -186,7 +267,7 @@ public sealed class WebDavClient
                     Regex.IsMatch(segment, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",
                         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                     throw new IOException($"Remote name cannot be represented safely on Windows: {path}");
-            if (excluded.IsMatch(path))
+            if (excluded?.IsMatch(path) == true)
                 continue;
             var expectedParent = path.Contains('/') ? path[..path.LastIndexOf('/')] + '/' : "";
             var actualParent = Uri.UnescapeDataString(Root.MakeRelativeUri(folder).ToString());
@@ -210,7 +291,7 @@ public sealed class WebDavClient
     }
 
     public async Task<DownloadedFile> DownloadAsync(string path, string filename, string? etag,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string action = "Downloading")
     {
         using var request = new HttpRequestMessage(HttpMethod.Get,
             new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString))));
@@ -218,15 +299,78 @@ public sealed class WebDavClient
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
-        await using (var destination = new FileStream(filename, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        var transfer = new FileTransfer(action, path, response.Content.Headers.ContentLength);
+        transfers.TryAdd(transfer, 0);
+        try
         {
-            await response.Content.CopyToAsync(destination, cancellationToken);
+            await using var destination = new FileStream(filename, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await transfer.CopyAsync(source, destination, cancellationToken);
             destination.Flush(true);
         }
+        finally { transfers.TryRemove(transfer, out _); }
         await using var downloaded = File.OpenRead(filename);
         return new DownloadedFile(filename,
             Convert.ToHexString(await SHA256.HashDataAsync(downloaded, cancellationToken)),
             response.Headers.ETag?.ToString());
+    }
+
+    public async Task CreateDirectoryAsync(string path, CancellationToken cancellationToken)
+    {
+        var folder = new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString)) + '/');
+        using var request = new HttpRequestMessage(new HttpMethod("MKCOL"), folder);
+        using var response = await http.SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task DeleteEmptyDirectoryAsync(string path, CancellationToken cancellationToken)
+    {
+        // DELETE is recursive. Hold an exclusive subtree lock from the unfiltered listing through DELETE.
+        var folder = new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString)) + '/');
+        using var acquire = new HttpRequestMessage(new HttpMethod("LOCK"), folder);
+        acquire.Headers.Add("Depth", "infinity");
+        acquire.Headers.Add("Timeout", "Second-60");
+        acquire.Content = new StringContent("""
+            <d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope>
+            <d:locktype><d:write/></d:locktype></d:lockinfo>
+            """, Encoding.UTF8, "application/xml");
+        using var locked = await http.SendAsync(acquire, cancellationToken);
+        if (locked.StatusCode != HttpStatusCode.OK || !locked.Headers.TryGetValues("Lock-Token", out var values) ||
+            values.SingleOrDefault() is not { } token || !token.StartsWith('<') || !token.EndsWith('>'))
+            throw new IOException($"Cannot safely delete {path}: exclusive WebDAV LOCK failed (HTTP {(int)locked.StatusCode}).");
+        var deleted = false;
+        try
+        {
+            using var check = new HttpRequestMessage(new HttpMethod("PROPFIND"), folder);
+            check.Headers.Add("Depth", "1");
+            check.Content = new StringContent("""
+                <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>
+                """, Encoding.UTF8, "application/xml");
+            using var listing = await http.SendAsync(check, cancellationToken);
+            listing.EnsureSuccessStatusCode();
+            var document = XDocument.Parse(await listing.Content.ReadAsStringAsync(cancellationToken));
+            if (ReadListing(document, folder, false, null).Children.Count != 0)
+                throw new IOException($"Remote directory is no longer empty: {path}");
+            using var request = new HttpRequestMessage(HttpMethod.Delete, folder);
+            request.Headers.Add("If", $"({token})");
+            using var response = await http.SendAsync(request, cancellationToken);
+            if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.NoContent))
+                throw new HttpRequestException($"WebDAV directory deletion failed: HTTP {(int)response.StatusCode}.",
+                    null, response.StatusCode);
+            deleted = true;
+        }
+        finally
+        {
+            // Successful DELETE removes the lock. Otherwise release it even when the pass was cancelled.
+            if (!deleted)
+            {
+                using var release = new HttpRequestMessage(new HttpMethod("UNLOCK"), folder);
+                release.Headers.Add("Lock-Token", token);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try { using var response = await http.SendAsync(release, timeout.Token); }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException) { }
+            }
+        }
     }
 
     public async Task UploadAsync(string path, string filename, string? etag, bool exists,
@@ -235,23 +379,22 @@ public sealed class WebDavClient
         if (exists && (etag is null || etag.StartsWith("W/", StringComparison.Ordinal)))
             throw new IOException("A strong ETag is required to safely overwrite a remote file.");
         var segments = path.Split('/');
-        for (var depth = 1; depth < segments.Length; depth++)
-        {
-            using var mkdir = new HttpRequestMessage(new HttpMethod("MKCOL"),
-                new Uri(Root, string.Join('/', segments.Take(depth).Select(Uri.EscapeDataString)) + '/'));
-            using var result = await http.SendAsync(mkdir, cancellationToken);
-            if (result.StatusCode != HttpStatusCode.MethodNotAllowed)
-                result.EnsureSuccessStatusCode();
-        }
         using var request = new HttpRequestMessage(HttpMethod.Put,
             new Uri(Root, string.Join('/', segments.Select(Uri.EscapeDataString))));
         if (exists)
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag!));
         else
             request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
-        request.Content = new StreamContent(File.OpenRead(filename));
-        using var response = await http.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await using var source = File.OpenRead(filename);
+        var transfer = new FileTransfer("Uploading", path, source.Length);
+        request.Content = new UploadContent(source, transfer);
+        transfers.TryAdd(transfer, 0);
+        try
+        {
+            using var response = await http.SendAsync(request, cancellationToken);
+            response.EnsureSuccessStatusCode();
+        }
+        finally { transfers.TryRemove(transfer, out _); }
     }
 
     public async Task DeleteAsync(string path, string? etag, CancellationToken cancellationToken)

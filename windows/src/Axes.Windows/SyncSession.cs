@@ -6,7 +6,7 @@ using Axes.Sync;
 namespace Axes.Windows;
 
 public sealed record SessionStatus(string Phase, DateTimeOffset? LastSync = null,
-    SyncResult? Result = null, int Pending = 0, string? Error = null);
+    SyncResult? Result = null, int Pending = 0, string? Error = null, FileTransfer? Transfer = null);
 
 public sealed class SyncSession : IAsyncDisposable
 {
@@ -16,9 +16,61 @@ public sealed class SyncSession : IAsyncDisposable
     private readonly Task worker;
     private SessionStatus status = new("Starting");
     public ConnectionProfile Profile { get; }
-    public SessionStatus Status => Volatile.Read(ref status);
+    private WebDavClient? remote;
+    private readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
+    public SessionStatus Status
+    {
+        get
+        {
+            lock (wake)
+            {
+                var current = Volatile.Read(ref status);
+                var transfer = remote?.CurrentTransfer;
+                var phase = transfer?.Action ?? (current.Phase == "Up to date" && queued.Count > 0 ?
+                    "Changes pending" : current.Phase);
+                return current with { Phase = phase, Pending = queued.Count, Transfer = transfer };
+            }
+        }
+    }
     public string[] Messages => messages.ToArray();
-    public bool Paused { get; set; }
+    private volatile bool paused;
+    public bool Paused
+    {
+        get => paused;
+        set => paused = value;
+    }
+
+    private bool manual;
+    private bool rescan;
+    private HashSet<string> changed = new(StringComparer.OrdinalIgnoreCase);
+    private long readyAt;
+    private CancellationTokenSource? polling;
+
+    private void OnChange(object sender, FileSystemEventArgs args)
+    {
+        if (Paused || args.ChangeType == WatcherChangeTypes.Changed && Directory.Exists(args.FullPath))
+            return;
+        lock (wake)
+        {
+            if (cancellation.IsCancellationRequested || rescan)
+                return;
+            foreach (var name in args is RenamedEventArgs rename ? new[] { rename.OldName, args.Name } : [args.Name])
+            {
+                var path = name!.Replace('\\', '/');
+                if (path.Equals(".axes-sync", StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith(".axes-sync/", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (changed.Count == 0)
+                    polling?.CancelAfter(1000);
+                changed.Add(path);
+                queued.Add(path);
+                readyAt = Environment.TickCount64 + 1000;
+                if (wake.CurrentCount == 0)
+                    wake.Release();
+            }
+        }
+    }
+
     public CloudFilesProvider? Cloud { get; private set; }
 
     public SyncSession(ConnectionProfile profile, int pollIntervalSeconds)
@@ -43,7 +95,7 @@ public sealed class SyncSession : IAsyncDisposable
                     http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
                         Convert.ToBase64String(Encoding.UTF8.GetBytes(profile.Username + ":" + password)));
                 }
-                var remote = new WebDavClient(http, url, profile.Username ?? "");
+                remote = new WebDavClient(http, url, profile.Username ?? "");
                 if (profile.UseCloudFiles)
                     Cloud = new CloudFilesProvider(profile.LocalFolder, remote, profile.Id, profile.Name, message =>
                     {
@@ -64,33 +116,147 @@ public sealed class SyncSession : IAsyncDisposable
                     while (messages.Count > 200)
                         messages.TryDequeue(out _);
                 }, Cloud);
+                lock (wake)
+                    queued.UnionWith(engine.State.ReadPending().Keys);
+                engine.State.PendingChanged += (path, pending) =>
+                {
+                    lock (wake)
+                    {
+                        if (pending)
+                            queued.Add(path);
+                        else if (!changed.Contains(path))
+                            queued.Remove(path);
+                    }
+                };
                 if (Cloud is not null)
                     await Cloud.ConnectAsync();
-                var forced = true;
-                do
+                using var watcher = new FileSystemWatcher(engine.LocalFolder)
                 {
-                    if (!Paused || forced)
+                    IncludeSubdirectories = true,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
+                        NotifyFilters.LastWrite | NotifyFilters.Size
+                };
+                watcher.Created += OnChange;
+                watcher.Deleted += OnChange;
+                watcher.Renamed += OnChange;
+                watcher.Changed += OnChange;
+                watcher.Error += (_, _) =>
+                {
+                    lock (wake)
                     {
-                        status = status with { Phase = "Synchronizing" };
-                        try
+                        rescan = true;
+                        if (!cancellation.IsCancellationRequested && wake.CurrentCount == 0)
+                            wake.Release();
+                    }
+                };
+                watcher.EnableRaisingEvents = true;
+                var nextPoll = Environment.TickCount64;
+                var interrupted = false;
+                var retryAt = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                var failures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                engine.RetryRequested += path => failures.Add(path);
+                while (!cancellation.IsCancellationRequested)
+                {
+                    HashSet<string>? paths = null;
+                    long delay;
+                    lock (wake)
+                    {
+                        var now = Environment.TickCount64;
+                        var nextRetry = retryAt.Count == 0 ? long.MaxValue : retryAt.Values.Min();
+                        var nextLocal = changed.Count == 0 ? nextRetry : Math.Min(readyAt, nextRetry);
+                        var local = !manual && !rescan && (interrupted || nextLocal < nextPoll);
+                        delay = manual ? 0 : Paused ? Timeout.Infinite : rescan ? 0 :
+                            Math.Max(0, Math.Min(nextLocal, nextPoll) - now);
+                        if (delay == 0)
                         {
-                            var result = await engine.SyncOnceAsync(cancellation.Token);
-                            var pending = engine.State.ReadPending();
-                            status = new SessionStatus(result.Failed == 0 ? "Up to date" : "Needs attention",
-                                DateTimeOffset.Now, result, pending.Count,
-                                pending.Values.FirstOrDefault(p => p.Error is not null)?.Error);
-                        }
-                        catch (Exception error) when (!cancellation.IsCancellationRequested)
-                        {
-                            status = new SessionStatus("Connection error", status.LastSync,
-                                status.Result, engine.State.ReadPending().Count, error.Message);
-                            messages.Enqueue(DateTime.Now.ToString("HH:mm:ss ") + error.Message);
-                            while (messages.Count > 200)
-                                messages.TryDequeue(out _);
+                            if (local)
+                            {
+                                if (changed.Count > 0 && (readyAt <= now || interrupted))
+                                {
+                                    paths = changed;
+                                    changed = new(StringComparer.OrdinalIgnoreCase);
+                                }
+                                else
+                                    paths = new(StringComparer.OrdinalIgnoreCase);
+                                foreach (var retry in retryAt.Where(r => r.Value <= now).ToArray())
+                                {
+                                    paths.Add(retry.Key);
+                                    retryAt.Remove(retry.Key);
+                                }
+                            }
+                            else
+                            {
+                                changed.Clear();
+                                retryAt.Clear();
+                                if (!manual && !rescan && !interrupted && status.LastSync is not null)
+                                    polling = new CancellationTokenSource();
+                            }
+                            manual = rescan = false;
                         }
                     }
-                    forced = await wake.WaitAsync(TimeSpan.FromSeconds(pollIntervalSeconds), cancellation.Token);
-                } while (!cancellation.IsCancellationRequested);
+                    if (delay != 0)
+                    {
+                        await wake.WaitAsync(TimeSpan.FromMilliseconds(delay), cancellation.Token);
+                        continue;
+                    }
+                    try
+                    {
+                        status = status with { Phase = "Checking for changes" };
+                        failures.Clear();
+                        var result = await engine.SyncOnceAsync(cancellation.Token, paths, polling?.Token ?? default,
+                            backgroundPoll: polling is not null);
+                        var pending = engine.State.ReadPending();
+                        lock (wake)
+                        {
+                            queued.Clear();
+                            queued.UnionWith(changed);
+                            queued.UnionWith(pending.Keys);
+                        }
+                        foreach (var path in retryAt.Keys.Where(p => !pending.ContainsKey(p)).ToArray())
+                            retryAt.Remove(path);
+                        foreach (var path in failures)
+                            if (pending.TryGetValue(path, out var item) && item.Attempts is >= 1 and <= 3)
+                                retryAt[path] = Environment.TickCount64 + (1000L << item.Attempts);
+                        var issue = pending.Values.FirstOrDefault(p => p.Error is not null);
+                        status = new SessionStatus(pending.Count == 0 ? "Up to date" : "Needs attention",
+                            DateTimeOffset.Now, result, Error: issue is null ? null :
+                                $"{issue.Path} — {issue.Error}" + (retryAt.ContainsKey(issue.Path) ?
+                                    " Retrying automatically." : ""));
+                    }
+                    catch (OperationCanceledException) when (polling?.IsCancellationRequested == true)
+                    {
+                        // Prioritize one local batch, then finish a full poll even under continuous writes.
+                        interrupted = true;
+                        nextPoll = Environment.TickCount64 + 1000;
+                        continue;
+                    }
+                    catch (Exception error) when (!cancellation.IsCancellationRequested)
+                    {
+                        status = new SessionStatus("Connection error", status.LastSync,
+                            status.Result, Error: error.Message);
+                        messages.Enqueue(DateTime.Now.ToString("HH:mm:ss ") + error.Message);
+                        while (messages.Count > 200)
+                            messages.TryDequeue(out _);
+                    }
+                    finally
+                    {
+                        lock (wake)
+                        {
+                            polling?.Dispose();
+                            polling = null;
+                        }
+                    }
+                    if (paths is not null && interrupted)
+                    {
+                        lock (wake)
+                            rescan = true;
+                    }
+                    if (paths is null)
+                    {
+                        interrupted = false;
+                        nextPoll = Environment.TickCount64 + pollIntervalSeconds * 1000L;
+                    }
+                }
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Exception error)
@@ -109,12 +275,12 @@ public sealed class SyncSession : IAsyncDisposable
 
     public void RequestSync()
     {
-        if (!cancellation.IsCancellationRequested)
-            try
-            {
+        lock (wake)
+        {
+            manual = true;
+            if (!cancellation.IsCancellationRequested && wake.CurrentCount == 0)
                 wake.Release();
-            }
-            catch (SemaphoreFullException) { }
+        }
     }
 
     public async ValueTask DisposeAsync()

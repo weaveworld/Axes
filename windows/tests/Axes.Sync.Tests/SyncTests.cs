@@ -34,6 +34,235 @@ public sealed class SyncTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DeleteRechecksChildrenUnderLockAndReleasesItOnFailure()
+    {
+        server.Directories["folder"] = 0;
+        await engine.SyncOnceAsync();
+        Directory.Delete(Path.Combine(localFolder, "folder"));
+        server.BeforeLock = path => server.Files[path + "/late.txt"] = new ServerFile("concurrent");
+        await Assert.ThrowsAsync<IOException>(() => engine.SyncOnceAsync());
+        Assert.Contains("UNLOCK folder", server.Requests);
+        Assert.DoesNotContain("DELETE folder", server.Requests);
+        Assert.Equal("concurrent", server.Files["folder/late.txt"].Content);
+        await engine.SyncOnceAsync();
+        Assert.Equal("concurrent", File.ReadAllText(Path.Combine(localFolder, "folder", "late.txt")));
+    }
+
+    [Fact]
+    public async Task MissingLockSupportNeverFallsBackToRecursiveDelete()
+    {
+        server.SupportsLocks = false;
+        Directory.CreateDirectory(Path.Combine(localFolder, "folder"));
+        await engine.SyncOnceAsync();
+        Directory.Delete(Path.Combine(localFolder, "folder"));
+        await Assert.ThrowsAsync<IOException>(() => engine.SyncOnceAsync());
+        Assert.DoesNotContain("DELETE folder", server.Requests);
+        Assert.Contains("folder", engine.State.ReadDirectories());
+        server.SupportsLocks = true;
+        await engine.SyncOnceAsync();
+        Assert.DoesNotContain("folder", server.Directories.Keys);
+    }
+
+    [Fact]
+    public void StartupOnlyCleansOwnedSnapshotsAndRejectsExternalPayloads()
+    {
+        var transfers = Path.Combine(engine.StateDirectory, "transfers");
+        var orphan = Path.Combine(transfers, Guid.NewGuid() + ".download");
+        var other = Path.Combine(transfers, "notes.upload");
+        var external = Path.Combine(sandbox, Guid.NewGuid() + ".upload");
+        File.WriteAllText(orphan, "partial");
+        File.WriteAllText(other, "keep");
+        File.WriteAllText(external, "keep");
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        Assert.False(File.Exists(orphan));
+        Assert.True(File.Exists(other));
+        engine.State.Queue("bad.txt", "Upload", "hash", external);
+        Assert.Throws<IOException>(() => engine.State.ReadPending());
+        Assert.Equal("keep", File.ReadAllText(external));
+    }
+
+    [Fact]
+    public async Task DisappearingDownloadRetiresTheQueueEntryAfterRestart()
+    {
+        server.Files["ghost.txt"] = new ServerFile("gone");
+        server.FailGetPath = "ghost.txt";
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        engine.Dispose();
+        server.Files.Clear();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        await engine.SyncOnceAsync();
+        Assert.Empty(engine.State.ReadPending());
+        Assert.Empty(engine.State.ReadFiles());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NewDescendantsUseServerParentSpelling(bool supportsSync)
+    {
+        server.SupportsSync = supportsSync;
+        server.Directories["Folder"] = 0;
+        var folder = Directory.CreateDirectory(Path.Combine(localFolder, "folder", "Child"));
+        File.WriteAllText(Path.Combine(folder.FullName, "file.txt"), "new");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Contains("Folder/Child", server.Directories.Keys);
+        Assert.Equal("new", server.Files["Folder/Child/file.txt"].Content);
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task LocalDeleteAfterLostPutResponseChecksRemoteBytes(bool overwrite, bool edited)
+    {
+        var file = Path.Combine(localFolder, "file.txt");
+        if (overwrite)
+        {
+            server.Files["file.txt"] = new ServerFile("before");
+            await engine.SyncOnceAsync();
+        }
+        File.WriteAllText(file, "uploaded");
+        server.DropPutResponse = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        File.Delete(file);
+        server.FailGetPath = "file.txt";
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.FailGetPath = null;
+        if (edited)
+            server.Files["file.txt"] = new ServerFile("later");
+        var result = await engine.SyncOnceAsync();
+        Assert.Equal(edited ? 0 : 1, result.Deleted);
+        Assert.Equal(edited, File.Exists(file));
+        Assert.Equal(edited, server.Files.ContainsKey("file.txt"));
+        if (edited)
+            Assert.Equal("later", File.ReadAllText(file));
+        Assert.Empty(engine.State.ReadPending());
+        Assert.Empty(Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnconfirmedUploadAndParentDeletionConverge(bool remoteEdit)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(localFolder, "folder"));
+        var file = Path.Combine(folder.FullName, "file");
+        File.WriteAllText(file, "mine");
+        server.DropPutResponse = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Directory.Delete(folder.FullName, true);
+        if (remoteEdit)
+            server.Files["folder/file"] = new ServerFile("theirs");
+        await engine.SyncOnceAsync();
+        Assert.Equal(remoteEdit, Directory.Exists(folder.FullName));
+        Assert.Equal(remoteEdit, server.Directories.ContainsKey("folder"));
+        if (remoteEdit)
+            Assert.Equal("theirs", File.ReadAllText(file));
+        Assert.Empty(engine.State.ReadPending());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnsentOrRejectedUploadCannotDeleteAnIndependentRemoteCreation(bool offline)
+    {
+        var file = Path.Combine(localFolder, "file.txt");
+        File.WriteAllText(file, "same");
+        if (offline)
+        {
+            server.FailListing = true;
+            await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
+            server.FailListing = false;
+        }
+        else
+        {
+            server.FailPut = true;
+            for (var i = 1; i <= 3; i++)
+            {
+                Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+                Assert.Equal(i, engine.State.ReadPending()["file.txt"].Attempts);
+            }
+            server.FailPut = false;
+        }
+        File.Delete(file);
+        server.Files["file.txt"] = new ServerFile("same");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("same", File.ReadAllText(file));
+        Assert.Empty(engine.State.ReadPending());
+    }
+
+    [Fact]
+    public async Task LockedFileAllowsUnrelatedDeletesInBothDirections()
+    {
+        File.WriteAllText(Path.Combine(localFolder, "local.txt"), "local");
+        server.Files["remote.txt"] = new ServerFile("remote");
+        await engine.SyncOnceAsync();
+        File.Delete(Path.Combine(localFolder, "local.txt"));
+        server.Files.TryRemove("remote.txt", out _);
+        using var busy = File.Open(Path.Combine(localFolder, "busy"), FileMode.Create, FileAccess.Write, FileShare.None);
+        Assert.Equal(new SyncResult(0, 0, 2, 0, 1), await engine.SyncOnceAsync());
+        Assert.Empty(server.Files);
+        Assert.False(File.Exists(Path.Combine(localFolder, "remote.txt")));
+        Assert.Equal("busy", Assert.Single(engine.State.ReadPending()).Key);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IdlePollingRotatesLargeTreesAndConfirmsCrossFolderMoves(bool supportsSync)
+    {
+        server.SupportsSync = supportsSync;
+        for (var i = 0; i < 80; i++)
+            server.Directories[$"dir{i:D2}"] = 0;
+        server.Files["dir00/file"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        server.Requests.Clear();
+        await engine.SyncOnceAsync(backgroundPoll: true);
+        Assert.Equal(65, server.Requests.Count);
+        Assert.DoesNotContain(server.Requests, r => r.EndsWith(" dir79"));
+        server.Requests.Clear();
+        await engine.SyncOnceAsync(backgroundPoll: true);
+        Assert.Equal(17, server.Requests.Count);
+        Assert.Contains(server.Requests, r => r.EndsWith(" dir79"));
+
+        server.Files.TryRemove("dir00/file", out _);
+        server.Files["dir79/file"] = new ServerFile("original");
+        server.FailGetPath = "dir79/file";
+        Assert.Equal(1, (await engine.SyncOnceAsync(backgroundPoll: true)).Failed);
+        Assert.True(File.Exists(Path.Combine(localFolder, "dir00", "file")));
+        server.FailGetPath = null;
+        await engine.SyncOnceAsync(backgroundPoll: true);
+        Assert.True(File.Exists(Path.Combine(localFolder, "dir79", "file")));
+        Assert.False(File.Exists(Path.Combine(localFolder, "dir00", "file")));
+        server.Requests.Clear();
+        await engine.SyncOnceAsync();
+        Assert.Equal(81, server.Requests.Count);
+    }
+
+    [Fact]
+    public async Task UnreadableRenameKeepsOriginalUntilUpload()
+    {
+        var old = Path.Combine(localFolder, "old");
+        var renamed = Path.Combine(localFolder, "new");
+        File.WriteAllText(old, "preserve");
+        await engine.SyncOnceAsync();
+        File.Move(old, renamed);
+        using (File.Open(renamed, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+            Assert.Equal("preserve", server.Files["old"].Content);
+        }
+        await engine.SyncOnceAsync();
+        Assert.Equal("preserve", server.Files["new"].Content);
+        Assert.DoesNotContain("old", server.Files.Keys);
+    }
+
+    [Fact]
     public async Task InitialMergeTransfersBothWaysAndSecondPassIsIdle()
     {
         File.WriteAllText(Path.Combine(localFolder, "local.txt"), "local");
@@ -88,6 +317,295 @@ public sealed class SyncTests : IAsyncLifetime
         server.Files["ű # %/a & b!.txt"] = new ServerFile("remote edit");
         Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
         Assert.Equal("remote edit", File.ReadAllText(Path.Combine(folder, "a & b!.txt")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EmptyFoldersSurviveRestartRenameAndDeleteInBothDirections(bool supportsSync)
+    {
+        server.SupportsSync = supportsSync;
+        Directory.CreateDirectory(Path.Combine(localFolder, "local", "nested"));
+        server.Directories["remote"] = 0;
+        await engine.SyncOnceAsync();
+        Assert.Contains("local/nested", server.Directories.Keys);
+        Assert.True(Directory.Exists(Path.Combine(localFolder, "remote")));
+
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        Directory.Move(Path.Combine(localFolder, "local"), Path.Combine(localFolder, "moved"));
+        server.Directories.TryRemove("remote", out _);
+        server.Directories["remote-new"] = 0;
+        await engine.SyncOnceAsync();
+        Assert.Contains("moved/nested", server.Directories.Keys);
+        Assert.DoesNotContain("local", server.Directories.Keys);
+        Assert.False(Directory.Exists(Path.Combine(localFolder, "remote")));
+        Assert.True(Directory.Exists(Path.Combine(localFolder, "remote-new")));
+
+        Directory.Delete(Path.Combine(localFolder, "moved"), true);
+        server.Directories.TryRemove("remote-new", out _);
+        await engine.SyncOnceAsync();
+        Assert.Empty(engine.State.ReadDirectories());
+        Assert.Single(server.Directories);
+        Assert.False(Directory.Exists(Path.Combine(localFolder, "remote-new")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TargetedPassLeavesSiblingChangesForTheNextPoll(bool supportsSync)
+    {
+        server.SupportsSync = supportsSync;
+        server.Directories["a"] = server.Directories["b"] = 0;
+        server.Files["b/remote.txt"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        File.WriteAllText(Path.Combine(localFolder, "a", "new.txt"), "upload");
+        File.WriteAllText(Path.Combine(localFolder, "b", "later.txt"), "local");
+        server.Files["b/remote.txt"] = new ServerFile("edited");
+        server.Files["root.txt"] = new ServerFile("unrelated");
+        server.Requests.Clear();
+        server.FailListingPath = "b";
+        var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "a/new.txt" };
+        Assert.Equal(1, (await engine.SyncOnceAsync(changes: changed)).Uploaded);
+        Assert.DoesNotContain(server.Requests, r => r.EndsWith(" b"));
+        Assert.DoesNotContain("b/later.txt", server.Files.Keys);
+        Assert.False(File.Exists(Path.Combine(localFolder, "root.txt")));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(localFolder, "b", "remote.txt")));
+
+        server.FailListingPath = null;
+        Assert.Equal(new SyncResult(1, 2, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("edited", File.ReadAllText(Path.Combine(localFolder, "b", "remote.txt")));
+    }
+
+    [Fact]
+    public async Task IndependentFoldersAreListedConcurrentlyWithABound()
+    {
+        for (var i = 0; i < 10; i++)
+            server.Directories[$"child{i}"] = 0;
+        var active = 0;
+        var maximum = 0;
+        var concurrent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.BeforeListing = async path =>
+        {
+            if (path.Length == 0)
+                return;
+            lock (concurrent)
+            {
+                maximum = Math.Max(maximum, ++active);
+                if (active >= 2)
+                    concurrent.TrySetResult();
+            }
+            await concurrent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            lock (concurrent)
+                active--;
+        };
+        await engine.SyncOnceAsync();
+        Assert.InRange(maximum, 2, 4);
+        Assert.Equal(10, engine.State.ReadDirectories().Count);
+    }
+
+    [Fact]
+    public async Task NotificationsForOurOwnDownloadsDoNotContactTheServer()
+    {
+        server.Directories["folder"] = 0;
+        server.Files["folder/file.txt"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        server.Requests.Clear();
+        await engine.SyncOnceAsync(changes: new HashSet<string> { "folder", "folder/file.txt" });
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task DirectoryRemovedWhileListingIsRecheckedFromItsParent()
+    {
+        server.Directories["vanishing"] = 0;
+        await engine.SyncOnceAsync();
+        var count = 0;
+        server.DuringListing = () =>
+        {
+            if (++count == 2)
+                server.Directories.TryRemove("vanishing", out _);
+        };
+        await engine.SyncOnceAsync();
+        Assert.False(Directory.Exists(Path.Combine(localFolder, "vanishing")));
+        Assert.Empty(engine.State.ReadDirectories());
+    }
+
+    [Fact]
+    public async Task BatchedParentAndDescendantEventsRemoveIntermediateDirectories()
+    {
+        var folder = Path.Combine(localFolder, "outer");
+        Directory.CreateDirectory(Path.Combine(folder, "inner", "empty"));
+        await engine.SyncOnceAsync();
+        Directory.Delete(folder, true);
+        await engine.SyncOnceAsync(changes: new HashSet<string> { "outer", "outer/inner/empty" });
+        Assert.Single(server.Directories);
+        Assert.Empty(engine.State.ReadDirectories());
+    }
+
+    [Fact]
+    public async Task InterruptedPollDoesNotPublishPartialTokensOrCountAsAFailedUpload()
+    {
+        server.Directories["folder"] = 0;
+        await engine.SyncOnceAsync();
+        server.Files["server.txt"] = new ServerFile("remote");
+        File.WriteAllText(Path.Combine(localFolder, "file.txt"), "local");
+        using var interrupted = new CancellationTokenSource();
+        server.DuringListing = interrupted.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.SyncOnceAsync(interruptListing: interrupted.Token));
+        Assert.Equal(0, Assert.Single(engine.State.ReadPending()).Value.Attempts);
+        server.DuringListing = null;
+        Assert.Equal(1, (await engine.SyncOnceAsync(changes: new HashSet<string> { "file.txt" })).Uploaded);
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+    }
+
+    [Fact]
+    public async Task ExcludedRemoteChildPreventsRecursiveDirectoryDeletion()
+    {
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root), ["folder/private"]);
+        server.Directories["folder"] = 0;
+        server.Files["folder/private"] = new ServerFile("keep");
+        await engine.SyncOnceAsync();
+        Directory.Delete(Path.Combine(localFolder, "folder"));
+        await Assert.ThrowsAsync<IOException>(() => engine.SyncOnceAsync());
+        Assert.DoesNotContain("DELETE folder", server.Requests);
+        Assert.Equal("keep", server.Files["folder/private"].Content);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChildEditWinsAgainstParentDeletion(bool localEdit)
+    {
+        server.Directories["folder"] = 0;
+        server.Files["folder/file.txt"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        var folder = Path.Combine(localFolder, "folder");
+        if (localEdit)
+        {
+            server.Directories.TryRemove("folder", out _);
+            server.Files.Clear();
+            File.WriteAllText(Path.Combine(folder, "file.txt"), "edited");
+        }
+        else
+        {
+            Directory.Delete(folder, true);
+            server.Files["folder/file.txt"] = new ServerFile("edited");
+        }
+        await engine.SyncOnceAsync();
+        Assert.Equal("edited", server.Files["folder/file.txt"].Content);
+        Assert.Equal("edited", File.ReadAllText(Path.Combine(folder, "file.txt")));
+        Assert.Contains("folder", engine.State.ReadDirectories());
+    }
+
+    [Fact]
+    public async Task FailedFolderRenamePreservesOriginalUntilCopySucceeds()
+    {
+        var folder = Path.Combine(localFolder, "old");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "file.txt"), "preserve");
+        await engine.SyncOnceAsync();
+        Directory.Move(folder, Path.Combine(localFolder, "new"));
+        server.FailPut = true;
+        var changed = new HashSet<string> { "old", "new" };
+        Assert.Equal(1, (await engine.SyncOnceAsync(changes: changed)).Failed);
+        Assert.Equal("preserve", server.Files["old/file.txt"].Content);
+        Assert.Contains("old", server.Directories.Keys);
+        server.FailPut = false;
+        await engine.SyncOnceAsync();
+        Assert.Equal("preserve", server.Files["new/file.txt"].Content);
+        Assert.DoesNotContain("old", server.Directories.Keys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LockedFileDoesNotBlockOtherTransfersOrPropagateADeletion(bool tracked)
+    {
+        var path = Path.Combine(localFolder, "busy.txt");
+        File.WriteAllText(path, "old");
+        if (tracked)
+            await engine.SyncOnceAsync();
+        File.WriteAllText(path, "edit");
+        File.WriteAllText(Path.Combine(localFolder, "other.txt"), "upload");
+        server.Files["from-server.txt"] = new ServerFile("download");
+        var retries = new List<string>();
+        engine.RetryRequested += retries.Add;
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal(new SyncResult(1, 1, 0, 0, 1), await engine.SyncOnceAsync());
+            Assert.Equal("upload", server.Files["other.txt"].Content);
+            Assert.Equal("download", File.ReadAllText(Path.Combine(localFolder, "from-server.txt")));
+            Assert.Equal(tracked ? "old" : null, server.Files.GetValueOrDefault("busy.txt")?.Content);
+            Assert.Equal("busy.txt", Assert.Single(retries));
+            Assert.Equal("ReadLocal", Assert.Single(engine.State.ReadPending()).Value.Kind);
+        }
+        Assert.Equal(1, (await engine.SyncOnceAsync(changes: new HashSet<string>(retries))).Uploaded);
+        Assert.Equal("edit", server.Files["busy.txt"].Content);
+        Assert.Empty(engine.State.ReadPending());
+    }
+
+    [Fact]
+    public async Task LockedQueuedUploadRetainsItsSnapshotUntilNewContentCanBeRead()
+    {
+        var path = Path.Combine(localFolder, "queued.txt");
+        File.WriteAllText(path, "snapshot");
+        server.FailPut = true;
+        var retries = new List<string>();
+        engine.RetryRequested += retries.Add;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal("queued.txt", Assert.Single(retries));
+        var payload = engine.State.ReadPending()["queued.txt"].Payload!;
+        server.FailPut = false;
+        File.WriteAllText(path, "newer");
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal(payload, engine.State.ReadPending()["queued.txt"].Payload);
+        Assert.Equal("snapshot", File.ReadAllText(payload));
+        Assert.Empty(server.Files);
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Equal("newer", server.Files["queued.txt"].Content);
+        Assert.False(File.Exists(payload));
+    }
+
+    [Fact]
+    public async Task EditDuringUploadIsPickedUpByTheNextWatcherBatch()
+    {
+        var path = Path.Combine(localFolder, "file.txt");
+        File.WriteAllText(path, "staged");
+        server.BeforePut = _ => File.WriteAllText(path, "later edit");
+        var changed = new HashSet<string> { "file.txt" };
+        Assert.Equal(1, (await engine.SyncOnceAsync(changes: changed)).Uploaded);
+        Assert.Equal("staged", server.Files["file.txt"].Content);
+        Assert.Equal("later edit", File.ReadAllText(path));
+        server.BeforePut = null;
+        Assert.Equal(1, (await engine.SyncOnceAsync(changes: changed)).Uploaded);
+        Assert.Equal("later edit", server.Files["file.txt"].Content);
+    }
+
+    [Fact]
+    public async Task TransferProgressReportsBytesAndClearsAfterSuccessAndFailure()
+    {
+        var client = new WebDavClient(http, server.Root);
+        var source = Path.Combine(sandbox, "source");
+        var destination = Path.Combine(sandbox, "destination");
+        File.WriteAllText(source, new string('x', 500000));
+        FileTransfer? observed = null;
+        server.BeforePut = _ => observed = client.CurrentTransfer;
+        await client.UploadAsync("sample", source, null, false, default);
+        Assert.NotNull(observed);
+        Assert.Equal("Uploading", observed.Action);
+        Assert.Equal("sample", observed.Path);
+        Assert.Equal(500000L, observed.Total);
+        Assert.Equal(observed.Total, observed.Bytes);
+        Assert.Null(client.CurrentTransfer);
+        server.TruncateDownload = true;
+        await Assert.ThrowsAnyAsync<IOException>(() => client.DownloadAsync("sample", destination, null, default));
+        Assert.Null(client.CurrentTransfer);
     }
 
     [Fact]

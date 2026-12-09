@@ -1,3 +1,4 @@
+using Axes.Sync;
 using System.Security.Principal;
 using System.Text.Json;
 using Windows.Storage.Provider;
@@ -16,9 +17,14 @@ public sealed record ConnectionProfile
     public bool Enabled { get; init; } = true;
     public string[] ExcludedPaths { get; init; } = [];
 
+    public bool CanReusePassword(Uri endpoint, string username) =>
+        Username == username && Uri.TryCreate(Url, UriKind.Absolute, out var saved) &&
+        saved.Scheme == endpoint.Scheme && saved.IdnHost == endpoint.IdnHost && saved.Port == endpoint.Port;
+
     public void DetachLocalFolder()
     {
         var stateDirectory = Path.Combine(LocalFolder, ".axes-sync");
+        SyncState.CheckStorage(stateDirectory);
         using var folderLock = Directory.Exists(stateDirectory) ? new FileStream(
             Path.Combine(stateDirectory, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
         if (File.Exists(Path.Combine(stateDirectory, "state.db")))

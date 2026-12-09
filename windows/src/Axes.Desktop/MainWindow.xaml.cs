@@ -6,6 +6,8 @@ using System.Windows.Threading;
 using Axes.Sync;
 using Axes.Windows;
 using Forms = System.Windows.Forms;
+using Drawing = System.Drawing;
+using System.Runtime.InteropServices;
 
 namespace Axes.Desktop;
 
@@ -15,6 +17,10 @@ public partial class MainWindow : Window
     private DesktopSettings settings;
     private readonly Dictionary<Guid, SyncSession> sessions = [];
     private readonly Forms.NotifyIcon tray;
+    private readonly Dictionary<string, Drawing.Icon> icons = [];
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr handle);
     private readonly DispatcherTimer timer;
     private readonly EventWaitHandle shutdownSignal;
     private readonly RegisteredWaitHandle shutdownWait;
@@ -29,10 +35,48 @@ public partial class MainWindow : Window
         settings = DesktopSettings.Load(filename);
         using var iconStream = System.Windows.Application.GetResourceStream(
             new Uri("pack://application:,,,/Assets/axes-tray.ico")).Stream;
+        var size = Forms.SystemInformation.SmallIconSize;
+        icons["Ready"] = new Drawing.Icon(iconStream, size);
+        foreach (var (state, color) in new[] { ("Checking", 0x426480), ("Syncing", 0x006EDC),
+            ("Paused", 0x85530A), ("Error", 0xC82333) })
+        {
+            using var bitmap = new Drawing.Bitmap(size.Width, size.Height);
+            using var graphics = Drawing.Graphics.FromImage(bitmap);
+            graphics.DrawIcon(icons["Ready"], new Drawing.Rectangle(Drawing.Point.Empty, size));
+            graphics.ScaleTransform(size.Width / 16f, size.Height / 16f);
+            graphics.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using var brush = new Drawing.SolidBrush(Drawing.Color.FromArgb(color | unchecked((int)0xFF000000)));
+            graphics.FillEllipse(Drawing.Brushes.White, 5, 5, 11, 11);
+            graphics.FillEllipse(brush, 6, 6, 10, 10);
+            using var pen = new Drawing.Pen(Drawing.Color.White, 1.5f);
+            switch (state)
+            {
+                case "Error":
+                    graphics.DrawLine(pen, 11, 7.5f, 11, 11.5f);
+                    graphics.FillEllipse(Drawing.Brushes.White, 10, 12.5f, 2, 2);
+                    break;
+                case "Paused":
+                    graphics.DrawLine(pen, 9.5f, 8.5f, 9.5f, 13.5f);
+                    graphics.DrawLine(pen, 12.5f, 8.5f, 12.5f, 13.5f);
+                    break;
+                case "Syncing":
+                    graphics.DrawArc(pen, 8.25f, 8.25f, 5.5f, 5.5f, 15, 275);
+                    graphics.FillPolygon(Drawing.Brushes.White,
+                        new Drawing.PointF[] { new(11, 7), new(14.5f, 9.5f), new(10.5f, 10.5f) });
+                    break;
+                case "Checking":
+                    graphics.DrawEllipse(pen, 8.5f, 8.5f, 4, 4);
+                    graphics.DrawLine(pen, 12, 12, 14, 14);
+                    break;
+            }
+            var handle = bitmap.GetHicon();
+            try { icons[state] = (Drawing.Icon)Drawing.Icon.FromHandle(handle).Clone(); }
+            finally { DestroyIcon(handle); }
+        }
         tray = new Forms.NotifyIcon
         {
             Text = "Axes",
-            Icon = new System.Drawing.Icon(iconStream, Forms.SystemInformation.SmallIconSize),
+            Icon = icons["Ready"],
             Visible = true
         };
         var menu = new Forms.ContextMenuStrip();
@@ -60,7 +104,7 @@ public partial class MainWindow : Window
             }
         };
         Closing += (_, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
-        timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         timer.Tick += (_, _) => RefreshStatus();
         timer.Start();
         shutdownSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\Axes.Shutdown");
@@ -132,6 +176,8 @@ public partial class MainWindow : Window
             var username = Username.Text.Trim();
             if (username.Length > 0 && url.Scheme != "https" && !url.IsLoopback)
                 throw new ArgumentException("Password authentication requires an HTTPS WebDAV URL.");
+            if (username.Length > 0 && Password.Password.Length == 0 && !selected!.CanReusePassword(url, username))
+                throw new ArgumentException("Enter a password for this server and username.");
             if (string.IsNullOrWhiteSpace(ServerName.Text))
                 throw new ArgumentException("Enter a connection name.");
             foreach (var other in settings.Connections.Where(p => p.Id != selected!.Id))
@@ -302,10 +348,36 @@ public partial class MainWindow : Window
         if (selected is null)
             return;
         RemoveConnectionButton.IsEnabled = settings.Connections.Any(p => p.Id == selected.Id);
-        tray.Text = $"Axes — Connections: {sessions.Count}; errors: " +
-            sessions.Values.Count(s => s.Status.Error is not null || s.Status.Result?.Failed > 0);
+        var states = sessions.ToDictionary(p => p.Key, p => p.Value.Status);
+        var errors = states.Values.Count(s => s.Error is not null);
+        var pending = states.Values.Sum(s => s.Pending);
+        var paused = sessions.Values.Count(s => s.Paused);
+        var active = states.Values.FirstOrDefault(s => s.Transfer is not null);
+        var checking = states.Values.Any(s => s.Phase == "Checking for changes");
+        var badge = errors > 0 ? "Error" : active is not null ? "Syncing" :
+            paused > 0 && paused == states.Count ? "Paused" : pending > 0 ? "Syncing" : checking ? "Checking" : "Ready";
+        var description = active is not null ? active.Phase : states.Count == 0 ? "No active connections" :
+            badge == "Ready" ? "Up to date" : badge == "Error" ? "Needs attention" : badge;
+        var tip = $"Axes — {description} · {pending} pending · {paused} paused · {errors} errors";
+        if (tray.Icon != icons[badge])
+            tray.Icon = icons[badge];
+        if (tray.Text != tip)
+            tray.Text = tip;
         sessions.TryGetValue(selected.Id, out var session);
-        var status = session?.Status;
+        var status = states.GetValueOrDefault(selected.Id);
+        var transfer = status?.Transfer;
+        TransferPath.Visibility = TransferBar.Visibility = transfer is null ? Visibility.Collapsed : Visibility.Visible;
+        if (transfer is null)
+            TransferSize.Text = "";
+        else
+        {
+            var bytes = transfer.Bytes;
+            TransferPath.Text = transfer.Path;
+            TransferBar.IsIndeterminate = transfer.Total is null;
+            TransferBar.Value = transfer.Total is > 0 ? 100.0 * bytes / transfer.Total.Value : 0;
+            TransferSize.Text = transfer.Total is { } total ?
+                $"{FormatSize(bytes)} of {FormatSize(total)}   ·   {TransferBar.Value:0}%" : FormatSize(bytes);
+        }
         SyncButton.IsEnabled = PauseButton.IsEnabled = session is not null && status?.Phase != "Cannot start";
         KeepLocalButton.IsEnabled = FreeSpaceButton.IsEnabled = session?.Cloud is not null &&
             status?.Phase is not ("Starting" or "Cannot start");
@@ -321,7 +393,8 @@ public partial class MainWindow : Window
             Activity.Text = "";
             return;
         }
-        Phase.Text = session.Paused ? "Paused" : status!.Phase;
+        Phase.Text = session.Paused && transfer is null && status!.Phase != "Checking for changes" ?
+            "Paused" : status!.Phase;
         var result = status!.Result;
         Details.Text = $"Last sync: {status.LastSync?.ToLocalTime().ToString("HH:mm:ss") ?? "—"}   ·   " +
             $"Pending: {status.Pending}\n" + (result is null ? "" :
@@ -330,6 +403,14 @@ public partial class MainWindow : Window
         Issue.Text = formError ?? status.Error ?? "";
         Activity.Text = string.Join(Environment.NewLine, session.Messages.TakeLast(25));
     }
+
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1048576 => $"{bytes / 1024d:0.#} KB",
+        < 1073741824 => $"{bytes / 1048576d:0.#} MB",
+        _ => $"{bytes / 1073741824d:0.##} GB"
+    };
 
     private async Task ExitAsync()
     {
@@ -346,8 +427,9 @@ public partial class MainWindow : Window
         finally
         {
             sessions.Clear();
-            tray.Icon?.Dispose();
             tray.Dispose();
+            foreach (var icon in icons.Values)
+                icon.Dispose();
             shutdownWait.Unregister(null);
             shutdownSignal.Dispose();
             System.Windows.Application.Current.Shutdown();

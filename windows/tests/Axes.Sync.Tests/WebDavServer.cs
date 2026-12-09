@@ -22,6 +22,9 @@ internal sealed class WebDavServer : IAsyncDisposable
     public ConcurrentDictionary<string, ServerFile> Files { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, byte> Directories { get; } = new(StringComparer.Ordinal);
     public ConcurrentQueue<string> Requests { get; } = [];
+    public bool SupportsLocks { get; set; } = true;
+    public Action<string>? BeforeLock { get; set; }
+    private readonly ConcurrentDictionary<string, string> locks = new();
     public bool SupportsSync { get; set; } = true;
     public bool ExpireToken { get; set; }
     public int ReportError { get; set; }
@@ -42,6 +45,7 @@ internal sealed class WebDavServer : IAsyncDisposable
     public string? RequiredAuthorization { get; set; }
     public Action<string>? BeforePut { get; set; }
     public Action<string>? DuringGet { get; set; }
+    public Func<string, Task>? BeforeListing { get; set; }
     public Action? DuringListing { get; set; }
     public Action<string>? BeforeDelete { get; set; }
 
@@ -63,8 +67,34 @@ internal sealed class WebDavServer : IAsyncDisposable
                 context.Response.StatusCode = 401;
                 return;
             }
+            if (method == "LOCK")
+            {
+                BeforeLock?.Invoke(path);
+                var token = $"<urn:uuid:{Guid.NewGuid()}>";
+                if (!SupportsLocks || context.Request.Headers["Depth"] != "infinity")
+                    context.Response.StatusCode = 405;
+                else if (!locks.TryAdd(path, token))
+                    context.Response.StatusCode = 423;
+                else
+                    context.Response.Headers["Lock-Token"] = token;
+                return;
+            }
+            if (method == "UNLOCK")
+            {
+                context.Response.StatusCode = locks.TryRemove(new(path, context.Request.Headers["Lock-Token"].ToString()))
+                    ? 204 : 409;
+                return;
+            }
+            if (method == "DELETE" && Directories.ContainsKey(path) &&
+                (!locks.TryGetValue(path, out var held) || context.Request.Headers["If"] != $"({held})"))
+            {
+                context.Response.StatusCode = 423;
+                return;
+            }
             if (method is "PROPFIND" or "REPORT")
             {
+                if (BeforeListing is not null)
+                    await BeforeListing(path);
                 DuringListing?.Invoke();
                 if (method == "PROPFIND" && context.Request.Headers["Depth"] == "1" && FailFullListing)
                 {
@@ -223,6 +253,14 @@ internal sealed class WebDavServer : IAsyncDisposable
             }
             if (method == "DELETE")
                 BeforeDelete?.Invoke(path);
+            if (method == "DELETE" && Directories.TryRemove(path, out _))
+            {
+                locks.TryRemove(path, out _);
+                foreach (var child in Files.Keys.Where(p => p.StartsWith(path + '/', StringComparison.Ordinal)))
+                    Files.TryRemove(child, out _);
+                context.Response.StatusCode = 204;
+                return;
+            }
             if (!Files.TryGetValue(path, out var file))
             {
                 context.Response.StatusCode = 404;
