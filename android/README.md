@@ -71,7 +71,9 @@ document provider. Its address is passed as a runtime instrumentation argument, 
    captured base versions. After restart, only a journal marked complete by a successful close can resume an upload.
    Interrupted edits and failed closes leave the original intact. Nonempty partial writes appear as separate
    local recovery copies. A successful close can intentionally save an empty file. Damaged journals are isolated
-   so other files stay accessible.
+   so other files stay accessible. Axes checks pending bytes against their saved hash before sending them.
+   A damaged upload can be recovered from a matching cache copy. HTTP 202 leaves the edit pending.
+   An offline download failure is recorded per file and other pinned files continue downloading.
 4. Replacements, deletes and renames require strong ETags. New uploads use `If-None-Match: *`. A stale
    upload preserves the local edit as a separate, pinned conflict file. A lost upload response is resolved
    by comparing content hashes before retrying. Failed destructive operations remain visible in Activity.

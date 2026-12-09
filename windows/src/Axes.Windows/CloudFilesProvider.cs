@@ -446,6 +446,8 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
                     identity.ETag is not null && downloaded.ETag != identity.ETag)
                     throw new IOException(
                         "The remote version changed. Synchronize the folder and open the file again.");
+                if (identity.ETag is not null && !identity.ETag.StartsWith("W/", StringComparison.Ordinal))
+                    SyncState.RecordHydration(stateDirectory, identity.Path, identity.ETag, downloaded.Hash);
                 await using var input = File.OpenRead(staging);
                 var buffer = new byte[65536];
                 var memory = Marshal.AllocHGlobal(buffer.Length);

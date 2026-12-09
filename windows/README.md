@@ -119,11 +119,13 @@ location when running an unpacked build. The installer provides a stable locatio
 1. The first pass merges existing local and remote files and folders, including empty folders. Matching content
    is adopted without an upload. On upgrade, folders are first recorded when present on both sides.
 2. After a successful baseline exists, a change on one side propagates to the other. Deletions propagate too.
-   Only a tracked item or a verified in-flight upload can cause deletion.
-   If a PUT response is lost and the local file disappears, Axes compares the remote bytes with the upload snapshot
-   before conditionally deleting the matching version. A different remote edit is kept.
+   Only a tracked item can cause deletion. After a lost first PUT response, a remote file is retained even if its
+   bytes match a deleted local draft. For an existing file, Axes compares the remote bytes with the upload snapshot
+   and the synchronized baseline before conditionally deleting a matching version. A different remote edit is kept.
    If a later local edit or undo supersedes an unconfirmed PUT, Axes verifies the server bytes before retrying.
-   Whole-file downloads reject partial responses and leave the last synchronized version intact. A listing must succeed before its paths are reconciled.
+   Upload snapshots are checked against their saved hash before transmission. A changed ETag with unchanged
+   content does not conflict with a local edit when the baseline hash is known.
+   Whole-file downloads reject partial responses and inconsistent lengths. A listing must succeed before its paths are reconciled.
    New or edited children restore missing parents. Folder creation runs parent first and removal runs child first.
    A Depth:0 PROPFIND discovers capabilities without enumerating folder members. Servers advertising
    `sync-collection` use an initial REPORT snapshot and then incremental reports per folder.
@@ -247,7 +249,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.2.20261209-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.3.20261209-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -263,10 +265,10 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Windows installer workflow can be run manually to produce downloadable build artifacts. Pushing a version tag
-matching the shared version (for example `@1.2.20261209`) builds/tests the app and attaches the installer and checksum to a
+matching the shared version (for example `@1.3.20261209`) builds/tests the app and attaches the installer and checksum to a
 GitHub Release. These builds are unsigned; code signing requires a separately configured signing identity.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.2.0.0` and `FileVersion` splits the date as `1.2.2026.1209`.
+so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1209`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
 `./windows/installer/test.ps1` checks per-user installation, startup selection, updating a running instance,

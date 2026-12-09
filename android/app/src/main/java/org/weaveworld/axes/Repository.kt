@@ -160,6 +160,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 ?: throw IOException("Pending local content is missing; synchronization stopped")
             val payload = File(payloads, operation.payload!!)
             require(payload.exists()) { "Pending local content is missing; synchronization stopped" }
+            check(sha256(payload) == document.contentHash) { "Pending local content is damaged" }
             payload.copyTo(file, overwrite = true)
         }
         if (file.exists() && (document.dirty || !document.remote || !document.stale && document.contentEtag == document.etag)) {
@@ -171,7 +172,8 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         val previousBusy = busy.value
         busy.value = "Downloading ${document.name}"
         try {
-            val tag = DavClient(connection.url, connection.username, vault.password(connection.id)).download(document.path, temporary)
+            val tag = DavClient(connection.url, connection.username, vault.password(connection.id))
+                .download(document.path, temporary, document.etag, document.size)
             check(temporary.renameTo(file)) { "Cannot finish download" }
             dao.put(document.copy(cached = true, contentEtag = tag ?: document.etag, etag = tag ?: document.etag,
                 contentHash = sha256(file), size = file.length(), accessed = System.currentTimeMillis(), stale = false, error = null))
@@ -284,7 +286,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 operations.forEach { dao.removeOperation(it.id) }
                 if (!document.remote) dao.removeDocument(id)
                 else dao.put(if (operations.any { it.kind == "UPLOAD" }) document.copy(dirty = false, cached = false,
-                    contentEtag = null, contentHash = null, error = null) else document.copy(error = null))
+                    size = -1, contentEtag = null, contentHash = null, error = null) else document.copy(error = null))
             }
             operations.mapNotNull(Operation::payload).forEach { File(payloads, it).delete() }
             if (!document.remote || operations.any { it.kind == "UPLOAD" }) File(content, id).delete()
@@ -416,6 +418,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                             }
                             if (!active) continue@connections
                         }
+                        var pinFailure: String? = null
                         val folders = java.util.ArrayDeque<String>()
                         folders.add("")
                         dao.collections(connection.id).map(CollectionState::path).filter(String::isNotEmpty).forEach(folders::add)
@@ -439,7 +442,19 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                     val active = gate.withLock {
                                         if (dao.connection(connection.id)?.paused != false) return@withLock false
                                         val current = dao.document(document.id)
-                                        if (current?.pinned == true && current.remote) ensureCached(current.id, allowStale = false)
+                                        if (current?.pinned == true && current.remote) {
+                                            try {
+                                                ensureCached(current.id, allowStale = false)
+                                            } catch (e: Exception) {
+                                                if (e is kotlinx.coroutines.CancellationException) throw e
+                                                successful = false
+                                                val message = e.message ?: "Offline download failed"
+                                                dao.put(current.copy(error = message))
+                                                val detail = "${current.path}: $message"
+                                                pinFailure = detail
+                                                dao.put(Event(connectionId = connection.id, message = detail, error = true))
+                                            }
+                                        }
                                         true
                                     }
                                     if (!active) continue@connections
@@ -447,8 +462,9 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                             }
                         }
                         val failed = dao.operations(connection.id).firstOrNull { it.error != null }
-                        if (failed == null) dao.synced(connection.id, System.currentTimeMillis())
-                        else dao.syncFailed(connection.id, "${failed.path}: ${failed.error}")
+                        val error = failed?.let { "${it.path}: ${it.error}" } ?: pinFailure
+                        if (error == null) dao.synced(connection.id, System.currentTimeMillis())
+                        else dao.syncFailed(connection.id, error)
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         successful = false
@@ -483,15 +499,21 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         when (operation.kind) {
             "UPLOAD" -> {
                 val payload = File(payloads, operation.payload!!)
-                require(payload.exists()) { "Upload content is missing; local file has been retained" }
-                val hash = sha256(payload)
+                val hash = requireNotNull(document.contentHash) { "Missing upload checksum" }
+                if (!payload.exists() || sha256(payload) != hash) {
+                    val cached = File(content, document.id)
+                    check(cached.exists() && sha256(cached) == hash) { "No intact local copy of the pending upload" }
+                    cached.copyTo(payload, overwrite = true)
+                    check(sha256(payload) == hash) { "Cannot restore pending upload" }
+                }
                 var tag: String?
                 try { tag = client.upload(operation.path, payload, operation.baseEtag) } catch (e: DavException) {
                     if (e.status != 412) throw e
                     val actual = client.stat(operation.path)
                     val remote = File(payloads, "${operation.id}.remote")
                     try {
-                        tag = if (actual == null) null else client.download(operation.path, remote) ?: actual.etag
+                        tag = if (actual == null) null else
+                            client.download(operation.path, remote, actual.etag, actual.size) ?: actual.etag
                         val remoteHash = if (actual == null) null else sha256(remote)
                         when {
                             remoteHash == hash -> Unit // A previous PUT succeeded before the process lost its response.
@@ -505,7 +527,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                 db.runInTransaction {
                                     stage(conflict, payload, null, null)
                                     dao.put(document.copy(dirty = false, cached = false, contentEtag = null, contentHash = null,
-                                        etag = tag, remote = true, error = "Local edit preserved as $name"))
+                                        etag = tag, size = remote.length(), remote = true, error = "Local edit preserved as $name"))
                                     dao.removeOperation(operation.id)
                                     dao.put(Event(connectionId = document.connectionId, message = "Conflict preserved: $name"))
                                 }

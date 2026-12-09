@@ -425,7 +425,8 @@ public sealed class SyncEngine : IDisposable
                     {
                         if (entry is not null)
                         {
-                            content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken);
+                            content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken,
+                                expectedLength: entry.Length);
                             if (content.Hash == change.Hash)
                             {
                                 // The server accepted our earlier PUT. The current local revision supersedes it.
@@ -458,14 +459,19 @@ public sealed class SyncEngine : IDisposable
                     }
                     if (entry is not null && verifyDeletion)
                     {
-                        content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken);
-                        remoteChanged = content.Hash != change!.Hash && content.Hash != previous?.Hash;
+                        content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken,
+                            expectedLength: entry.Length);
+                        // A failed first PUT may never have reached the server. Equal bytes do not prove ownership.
+                        remoteChanged = previous is null || content.Hash != change!.Hash && content.Hash != previous.Hash;
                     }
                     else if (content is null && entry is not null && (entry.ETag is null ||
-                        entry.ETag.StartsWith("W/", StringComparison.Ordinal)))
+                        entry.ETag.StartsWith("W/", StringComparison.Ordinal) ||
+                        remoteChanged && localHash is not null && localChanged && previous is not null))
                     {
+                        // A remote touch can change a strong ETag without changing the synchronized bytes.
                         State.Queue(path, localChanged ? "Reconcile" : "Download", localHash, change?.Payload);
-                        content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken);
+                        content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken,
+                            expectedLength: entry.Length);
                         remoteChanged = content.Hash != previous?.Hash;
                     }
                     if (!localChanged && !remoteChanged)
@@ -496,12 +502,13 @@ public sealed class SyncEngine : IDisposable
                             await using var cached = File.OpenRead(GetLocalPath(path));
                             previousHash = Convert.ToHexString(await SHA256.HashDataAsync(cached, cancellationToken));
                         }
-                        content ??= await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken);
+                        content ??= await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken,
+                            expectedLength: entry.Length);
                         if (localHash != content.Hash)
                         {
                             var filename = GetLocalPath(path);
                             Directory.CreateDirectory(Path.GetDirectoryName(filename)!);
-                            if (verifyDeletion)
+                            if (localHash is null)
                                 for (var i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/', i + 1))
                                     keep.Add(path[..i]);
                             if (File.Exists(filename))
@@ -533,10 +540,17 @@ public sealed class SyncEngine : IDisposable
                     }
                     else if (localHash is not null && localChanged)
                     {
-                        State.Queue(path, "Uploading", localHash, change!.Payload);
+                        await using var source = File.OpenRead(change!.Payload!);
+                        if (Convert.ToHexString(await SHA256.HashDataAsync(source, cancellationToken)) != localHash)
+                        {
+                            State.Queue(path, "Reconcile", localHash, change.Payload);
+                            throw new IOException("Upload snapshot damaged. Retrying from the local file.");
+                        }
+                        source.Position = 0;
+                        State.Queue(path, "Uploading", localHash, change.Payload);
                         try
                         {
-                            await remote.UploadAsync(remotePath, change.Payload!, entry?.ETag,
+                            await remote.UploadAsync(remotePath, source, entry?.ETag,
                                 entry is not null, cancellationToken);
                         }
                         catch (HttpRequestException error) when (error.StatusCode is not null)

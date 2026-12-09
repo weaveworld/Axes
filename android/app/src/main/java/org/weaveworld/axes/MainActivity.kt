@@ -282,7 +282,7 @@ class MainActivity : ComponentActivity() {
                                     Row(verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Icon(icon, label, Modifier.size(16.dp), tint = tint)
-                                        if (!document.directory) Text(Formatter.formatShortFileSize(this@MainActivity, document.size),
+                                        if (!document.directory && document.size >= 0) Text(Formatter.formatShortFileSize(this@MainActivity, document.size),
                                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         if (document.error != null || document.dirty) Text(document.error ?: "Waiting to upload",
                                             Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,

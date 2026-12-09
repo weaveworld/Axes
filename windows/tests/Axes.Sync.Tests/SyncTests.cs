@@ -136,11 +136,12 @@ public sealed class SyncTests : IAsyncLifetime
         if (edited)
             server.Files["file.txt"] = new ServerFile("later");
         var result = await engine.SyncOnceAsync();
-        Assert.Equal(edited ? 0 : 1, result.Deleted);
-        Assert.Equal(edited, File.Exists(file));
-        Assert.Equal(edited, server.Files.ContainsKey("file.txt"));
-        if (edited)
-            Assert.Equal("later", File.ReadAllText(file));
+        var preserve = !overwrite || edited;
+        Assert.Equal(preserve ? 0 : 1, result.Deleted);
+        Assert.Equal(preserve, File.Exists(file));
+        Assert.Equal(preserve, server.Files.ContainsKey("file.txt"));
+        if (preserve)
+            Assert.Equal(edited ? "later" : "uploaded", File.ReadAllText(file));
         Assert.Empty(engine.State.ReadPending());
         Assert.Empty(Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers")));
     }
@@ -159,10 +160,9 @@ public sealed class SyncTests : IAsyncLifetime
         if (remoteEdit)
             server.Files["folder/file"] = new ServerFile("theirs");
         await engine.SyncOnceAsync();
-        Assert.Equal(remoteEdit, Directory.Exists(folder.FullName));
-        Assert.Equal(remoteEdit, server.Directories.ContainsKey("folder"));
-        if (remoteEdit)
-            Assert.Equal("theirs", File.ReadAllText(file));
+        Assert.True(Directory.Exists(folder.FullName));
+        Assert.True(server.Directories.ContainsKey("folder"));
+        Assert.Equal(remoteEdit ? "theirs" : "mine", File.ReadAllText(file));
         Assert.Empty(engine.State.ReadPending());
     }
 
@@ -196,19 +196,92 @@ public sealed class SyncTests : IAsyncLifetime
         Assert.Empty(engine.State.ReadPending());
     }
 
+    private sealed class OfflinePutHandler() : DelegatingHandler(new HttpClientHandler())
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            request.Method == HttpMethod.Put ? throw new HttpRequestException("Offline") : base.SendAsync(request, token);
+    }
+
     [Fact]
-    public async Task PartialResponseNeverReplacesTheLocalFileOrAdvancesItsBaseline()
+    public async Task FailedFirstPutCannotDeleteAnIdenticalRemoteCreation()
+    {
+        engine.Dispose();
+        using var offline = new HttpClient(new OfflinePutHandler());
+        engine = new SyncEngine(localFolder, new WebDavClient(offline, server.Root));
+        var file = Path.Combine(localFolder, "draft");
+        File.WriteAllText(file, "");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        File.Delete(file);
+        server.Files["draft"] = new ServerFile("");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.True(server.Files.ContainsKey("draft"));
+        Assert.True(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task DamagedSnapshotIsNeverSentAndIsRestagedOnRetry()
+    {
+        var file = Path.Combine(localFolder, "note");
+        File.WriteAllText(file, "original");
+        await engine.SyncOnceAsync();
+        File.WriteAllText(file, "latest");
+        server.FailListing = true;
+        await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
+        server.FailListing = false;
+        File.WriteAllText(engine.State.ReadPending()["note"].Payload!, "damaged");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal("original", server.Files["note"].Content);
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Equal("latest", server.Files["note"].Content);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TouchDoesNotConflictWithLocalEdits(bool omitGetTag)
+    {
+        server.OmitGetETag = omitGetTag;
+        server.Files["note"] = new ServerFile("original");
+        await engine.SyncOnceAsync();
+        Assert.Equal(server.Files["note"].ETag, engine.State.ReadFiles()["note"].ETag);
+        server.Files["note"] = new ServerFile("original");
+        File.WriteAllText(Path.Combine(localFolder, "note"), "my edit");
+        Assert.Equal(new SyncResult(1, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal("my edit", server.Files["note"].Content);
+    }
+
+    [Fact]
+    public async Task RepeatedPageExpiryFallsBackToACompleteListing()
+    {
+        server.ReportPageSize = 1;
+        server.Files["a"] = new ServerFile("a");
+        server.Files["b"] = new ServerFile("b");
+        server.DuringListing = () =>
+        {
+            server.ExpireToken = true;
+            if (server.Requests.Count > 10) server.FailListing = true;
+        };
+        Assert.Equal(2, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal(4, server.Requests.Count(r => r.StartsWith("REPORT ")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PartialResponseNeverReplacesTheLocalFileOrAdvancesItsBaseline(bool shortBody)
     {
         var path = Path.Combine(localFolder, "note");
         File.WriteAllText(path, "original");
         await engine.SyncOnceAsync();
         var baseline = engine.State.ReadFiles()["note"];
         server.Files["note"] = new ServerFile("full-content");
-        server.PartialDownload = true;
+        server.ShortBody = shortBody;
+        server.PartialDownload = !shortBody;
         Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
         Assert.Equal("original", File.ReadAllText(path));
         Assert.Equal(baseline, engine.State.ReadFiles()["note"]);
         Assert.Single(engine.State.ReadPending());
+        server.ShortBody = false;
         server.PartialDownload = false;
         Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
         Assert.Equal("full-content", File.ReadAllText(path));
@@ -685,7 +758,8 @@ public sealed class SyncTests : IAsyncLifetime
         File.WriteAllText(source, new string('x', 500000));
         FileTransfer? observed = null;
         server.BeforePut = _ => observed = client.CurrentTransfer;
-        await client.UploadAsync("sample", source, null, false, default);
+        await using var input = File.OpenRead(source);
+        await client.UploadAsync("sample", input, null, false, default);
         Assert.NotNull(observed);
         Assert.Equal("Uploading", observed.Action);
         Assert.Equal("sample", observed.Path);

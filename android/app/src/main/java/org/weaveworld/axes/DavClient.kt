@@ -104,11 +104,14 @@ class DavClient(url: String, private val username: String, private val password:
         }
     }
 
-    fun download(path: String, target: File): String? {
+    fun download(path: String, target: File, etag: String? = null, size: Long = -1): String? {
         http.newCall(request(path).get().build()).execute().use {
-            if (it.code != 200) throw DavException(it.code, "Download failed")
-            it.body!!.byteStream().use { input -> target.outputStream().use(input::copyTo) }
-            return it.header("ETag")
+            if (it.code != 200 || it.header("Content-Range") != null) throw DavException(it.code, "Download failed")
+            val tag = it.header("ETag")
+            val bytes = it.body!!.byteStream().use { input -> target.outputStream().use(input::copyTo) }
+            if (size >= 0 && (tag == null || tag == etag) && bytes != size)
+                throw IOException("Download length differs from the DAV listing for $path")
+            return tag
         }
     }
 
@@ -116,7 +119,7 @@ class DavClient(url: String, private val username: String, private val password:
         require(etag == null || (!etag.startsWith("W/") && etag.startsWith('"'))) { "Server must supply a strong ETag to replace a file" }
         http.newCall(request(path).header(if (etag == null) "If-None-Match" else "If-Match", etag ?: "*")
             .put(source.asRequestBody()).build()).execute().use {
-            if (!it.isSuccessful) throw DavException(it.code, "Upload failed")
+            if (it.code !in listOf(200, 201, 204)) throw DavException(it.code, "Upload not confirmed")
             return it.header("ETag")
         }
     }
@@ -183,7 +186,7 @@ class DavClient(url: String, private val username: String, private val password:
         } ?: 0
         return DavEntry(path, props.first { it.name == "resourcetype" }.contains("collection"),
             props.firstOrNull { it.name == "getetag" }?.text?.trim()?.takeIf(String::isNotEmpty),
-            props.firstOrNull { it.name == "getcontentlength" }?.text?.trim()?.toLongOrNull() ?: 0, modified)
+            props.firstOrNull { it.name == "getcontentlength" }?.text?.trim()?.toLongOrNull() ?: -1, modified)
     }
 
     private fun relative(href: String): String? {

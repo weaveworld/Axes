@@ -139,6 +139,7 @@ public sealed class WebDavClient
             }
             var report = token is not null;
             var triedReport = report;
+            var restarted = false;
             var pageTokens = new HashSet<string>(StringComparer.Ordinal);
             if (token is not null)
                 pageTokens.Add(token);
@@ -175,6 +176,9 @@ public sealed class WebDavClient
                     catch (XmlException) { }
                     if (error?.Name == dav + "error" && error.Element(dav + "valid-sync-token") is not null)
                     {
+                        // A second expiry in this collection falls back to one full PROPFIND.
+                        report = !restarted;
+                        restarted = true;
                         token = null;
                         children.Clear();
                         pageTokens.Clear();
@@ -291,7 +295,7 @@ public sealed class WebDavClient
     }
 
     public async Task<DownloadedFile> DownloadAsync(string path, string filename, string? etag,
-        CancellationToken cancellationToken, string action = "Downloading")
+        CancellationToken cancellationToken, string action = "Downloading", long? expectedLength = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get,
             new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString))));
@@ -308,13 +312,15 @@ public sealed class WebDavClient
             await using var destination = new FileStream(filename, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
             await transfer.CopyAsync(source, destination, cancellationToken);
+            if (expectedLength is not null && destination.Length != expectedLength)
+                throw new IOException($"Download length differs from the DAV listing for {path}.");
             destination.Flush(true);
         }
         finally { transfers.TryRemove(transfer, out _); }
         await using var downloaded = File.OpenRead(filename);
         return new DownloadedFile(filename,
             Convert.ToHexString(await SHA256.HashDataAsync(downloaded, cancellationToken)),
-            response.Headers.ETag?.ToString());
+            response.Headers.ETag?.ToString() ?? request.Headers.IfMatch.SingleOrDefault()?.ToString());
     }
 
     public async Task CreateDirectoryAsync(string path, CancellationToken cancellationToken)
@@ -375,7 +381,7 @@ public sealed class WebDavClient
         }
     }
 
-    public async Task UploadAsync(string path, string filename, string? etag, bool exists,
+    public async Task UploadAsync(string path, Stream source, string? etag, bool exists,
         CancellationToken cancellationToken)
     {
         if (exists && (etag is null || etag.StartsWith("W/", StringComparison.Ordinal)))
@@ -387,7 +393,6 @@ public sealed class WebDavClient
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag!));
         else
             request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
-        await using var source = File.OpenRead(filename);
         var transfer = new FileTransfer("Uploading", path, source.Length);
         request.Content = new UploadContent(source, transfer);
         transfers.TryAdd(transfer, 0);

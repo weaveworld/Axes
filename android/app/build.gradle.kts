@@ -11,8 +11,8 @@ android {
         applicationId = "org.weaveworld.axes"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.2.20261209"
+        versionCode = 3
+        versionName = "1.3.20261209"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }
