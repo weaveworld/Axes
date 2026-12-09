@@ -37,6 +37,8 @@ internal sealed class WebDavServer : IAsyncDisposable
     public bool DropPutResponse { get; set; }
     public bool PartialDownload { get; set; }
     public bool TruncateDownload { get; set; }
+    public bool ShortBody { get; set; }
+    public bool OmitGetETag { get; set; }
     public bool OmitETags { get; set; }
     public bool WeakETags { get; set; }
     public bool OmitFileResourceType { get; set; }
@@ -286,7 +288,7 @@ internal sealed class WebDavServer : IAsyncDisposable
                     context.Response.StatusCode = 503;
                     return;
                 }
-                if (!OmitETags)
+                if (!OmitETags && !OmitGetETag)
                     context.Response.Headers.ETag = (WeakETags ? "W/" : "") + file.ETag;
                 if (PartialDownload)
                 {
@@ -303,7 +305,7 @@ internal sealed class WebDavServer : IAsyncDisposable
                     context.Abort();
                     return;
                 }
-                await context.Response.WriteAsync(file.Content);
+                await context.Response.WriteAsync(ShortBody ? file.Content[..3] : file.Content);
                 return;
             }
             context.Response.StatusCode = 405;

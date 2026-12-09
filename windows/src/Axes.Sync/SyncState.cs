@@ -75,6 +75,23 @@ public sealed class SyncState : IDisposable
         }
     }
 
+    // Explorer hydrates on a separate thread. Only replace the marker for this exact remote version.
+    public static void RecordHydration(string directory, string path, string etag, string hash)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(directory, "state.db"), Mode = SqliteOpenMode.ReadWrite, Pooling = false
+        }.ToString());
+        db.Open();
+        db.CreateCollation("PATH", StringComparer.OrdinalIgnoreCase.Compare);
+        using var command = db.CreateCommand();
+        command.CommandText = "UPDATE files SET hash = $hash WHERE path = $path AND hash = 'cloud:' || $etag AND etag = $etag";
+        command.Parameters.AddWithValue("$hash", hash);
+        command.Parameters.AddWithValue("$path", path);
+        command.Parameters.AddWithValue("$etag", etag);
+        command.ExecuteNonQuery();
+    }
+
     private const string RemoteListingVersion = "1\n";
 
     public RemoteListing? ReadRemoteListing(string exclusions)

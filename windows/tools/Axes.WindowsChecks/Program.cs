@@ -101,7 +101,9 @@ try
     await Task.Delay(100);
     if (provider.Inspect(filename).IsPartial || transport.Gets < 1)
         throw new Exception("The downloaded file did not become locally available.");
-    checks.Add("ordinary file open hydrates exact remote bytes");
+    if (engine.State.ReadFiles()["on-demand.txt"].Hash != Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))))
+        throw new Exception("Hydration did not record the content baseline.");
+    checks.Add("ordinary file open hydrates exact remote bytes and records their hash");
     Console.WriteLine("PASS: " + checks[^1]);
 
     using (var reader = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read))

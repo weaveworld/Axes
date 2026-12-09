@@ -103,7 +103,7 @@ class AxesDocumentsProvider : DocumentsProvider() {
                 AndroidDocument.COLUMN_DOCUMENT_ID -> id
                 AndroidDocument.COLUMN_DISPLAY_NAME -> document.name
                 AndroidDocument.COLUMN_MIME_TYPE -> mimeType(document)
-                AndroidDocument.COLUMN_SIZE -> document.size
+                AndroidDocument.COLUMN_SIZE -> document.size.takeIf { it >= 0 }
                 AndroidDocument.COLUMN_LAST_MODIFIED -> document.modified
                 AndroidDocument.COLUMN_FLAGS -> if (document.directory) AndroidDocument.FLAG_DIR_SUPPORTS_CREATE else
                     AndroidDocument.FLAG_SUPPORTS_WRITE or AndroidDocument.FLAG_SUPPORTS_DELETE or AndroidDocument.FLAG_SUPPORTS_RENAME

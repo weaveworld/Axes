@@ -37,6 +37,9 @@ class RepositoryTest {
     private val requests = mutableListOf<String>()
     @Volatile private var rejectUploads = false
     @Volatile private var failDownloads = false
+    @Volatile private var failedPath: String? = null
+    @Volatile private var shortBody = false
+    @Volatile private var deferred = false
 
     @Before fun start() = runBlocking(Dispatchers.IO) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
@@ -59,10 +62,11 @@ class RepositoryTest {
                             else listing(listOf(path))
                         } else listing(files.keys.toList())
                     }
-                    "GET" -> if (failDownloads) MockResponse().setResponseCode(503)
+                    "GET" -> if (failDownloads || path == failedPath) MockResponse().setResponseCode(503)
                         else if (current == null) MockResponse().setResponseCode(404)
-                        else MockResponse().setHeader("ETag", current.second).setBody(current.first)
+                        else MockResponse().setHeader("ETag", current.second).setBody(if (shortBody) current.first.take(3) else current.first)
                     "PUT" -> {
+                        if (deferred) return MockResponse().setResponseCode(202)
                         val precondition = request.getHeader("If-Match")
                         if (precondition != null && precondition != current?.second || request.getHeader("If-None-Match") == "*" && current != null)
                             MockResponse().setResponseCode(412)
@@ -337,6 +341,76 @@ class RepositoryTest {
         assertTrue(repository.sync())
         assertEquals("queued bytes", files["queued.txt"]!!.first)
         assertEquals("queued bytes", repository.cachedFile(id).readText())
+    }
+
+    @Test fun damagedPayloadRecoversOnlyFromVerifiedCache() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("latest edit") }
+        val id = repository.importFile(connectionId, "", "note", source)
+        val operation = database.dao().operations(connectionId).single()
+        File(context.filesDir, "pending/${operation.payload}").writeText("damaged")
+        val cache = File(context.filesDir, "content/$id")
+        cache.writeText("also damaged")
+        assertFalse(repository.sync())
+        assertFalse(requests.contains("PUT note"))
+        assertTrue(database.dao().document(id)!!.dirty)
+        cache.writeText("latest edit")
+        assertTrue(repository.sync())
+        assertEquals("latest edit", files["note"]!!.first)
+        assertEquals("latest edit", repository.cachedFile(id).readText())
+    }
+
+    @Test fun deferredUploadRetainsEditUntilServerConfirmsIt() = runBlocking(Dispatchers.IO) {
+        files["note"] = "original" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note")!!.id
+        val edit = repository.beginEdit(id, true)
+        edit.file.writeText("latest")
+        repository.finishEdit(edit)
+        deferred = true
+        assertFalse(repository.sync())
+        assertTrue(database.dao().document(id)!!.dirty)
+        assertEquals("latest", repository.cachedFile(id).readText())
+        assertEquals(1, database.dao().operations(connectionId).size)
+        deferred = false
+        files["note"] = "latest" to "\"committed\""
+        assertTrue(repository.sync())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+        assertEquals("latest", repository.cachedFile(id).readText())
+    }
+
+    @Test fun pinnedDownloadRetriesShortSuccessWithoutReplacingGoodCache() = runBlocking(Dispatchers.IO) {
+        files["note"] = "original" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note")!!.id
+        val cache = repository.cachedFile(id)
+        repository.pin(id, true)
+        files["note"] = "new content" to "\"changed\""
+        shortBody = true
+        assertFalse(repository.sync())
+        assertEquals("original", cache.readText())
+        assertTrue(database.dao().document(id)!!.stale)
+        shortBody = false
+        assertTrue(repository.sync())
+        assertEquals("new content", cache.readText())
+    }
+
+    @Test fun failedPinDoesNotBlockLaterDownloads() = runBlocking(Dispatchers.IO) {
+        files["a"] = "first" to "\"a\""
+        files["b"] = "second" to "\"b\""
+        repository.refresh(connectionId, "")
+        val a = database.dao().documentAt(connectionId, "a")!!.id
+        val b = database.dao().documentAt(connectionId, "b")!!.id
+        repository.pin(a, true)
+        repository.pin(b, true)
+        failedPath = "a"
+        assertFalse(repository.sync())
+        assertNotNull(database.dao().document(a)!!.error)
+        assertNotNull(database.dao().connection(connectionId)!!.error)
+        assertTrue(database.dao().document(b)!!.cached)
+        failedPath = null
+        assertTrue(repository.sync())
+        assertNull(database.dao().document(a)!!.error)
+        assertNull(database.dao().connection(connectionId)!!.error)
     }
 
     @Test fun concurrentRemoteEditPreservesBothVersions() = runBlocking(Dispatchers.IO) {
