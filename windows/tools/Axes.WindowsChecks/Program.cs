@@ -331,6 +331,24 @@ try
         checks.Add("a locked local file is retried independently and does not block another upload");
         Console.WriteLine("PASS: " + checks[^1]);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var destination = Path.Combine(root, "renamed-locked.txt");
+        File.Move(busy, destination);
+        File.AppendAllText(destination, " and edited");
+        using (File.Open(destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            while (session.Status.Error is null)
+                await Task.Delay(50, deadline.Token);
+            if (await http.GetStringAsync(new Uri(endpoint, "locked.txt")) != "retry after unlocking")
+                throw new Exception("A locked rename lost its original before upload.");
+        }
+        while (session.Status.Pending != 0 || session.Status.Error is not null)
+            await Task.Delay(50, deadline.Token);
+        if (await http.GetStringAsync(new Uri(endpoint, "renamed-locked.txt")) != "retry after unlocking and edited" ||
+            (await remote.ListAsync(all, deadline.Token)).Entries.ContainsKey("locked.txt"))
+            throw new Exception("Unlocking did not complete both sides of the rename before polling.");
+        checks.Add("a locked rename retains the original until the edited destination uploads");
+        Console.WriteLine("PASS: " + checks[^1]);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
         session.Paused = true;
         var beforeRecovery = session.Status.LastSync;
         var pausedFilename = Path.Combine(root, "paused-local.txt");

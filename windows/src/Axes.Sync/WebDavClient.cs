@@ -298,7 +298,9 @@ public sealed class WebDavClient
         if (etag is not null && !etag.StartsWith("W/", StringComparison.Ordinal))
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentRange is not null)
+            throw new HttpRequestException($"Expected a complete download for {path}, got HTTP {(int)response.StatusCode}.",
+                null, response.StatusCode);
         var transfer = new FileTransfer(action, path, response.Content.Headers.ContentLength);
         transfers.TryAdd(transfer, 0);
         try

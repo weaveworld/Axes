@@ -121,7 +121,9 @@ location when running an unpacked build. The installer provides a stable locatio
 2. After a successful baseline exists, a change on one side propagates to the other. Deletions propagate too.
    Only a tracked item or a verified in-flight upload can cause deletion.
    If a PUT response is lost and the local file disappears, Axes compares the remote bytes with the upload snapshot
-   before conditionally deleting the matching version. A different remote edit is kept. A listing must succeed before its paths are reconciled.
+   before conditionally deleting the matching version. A different remote edit is kept.
+   If a later local edit or undo supersedes an unconfirmed PUT, Axes verifies the server bytes before retrying.
+   Whole-file downloads reject partial responses and leave the last synchronized version intact. A listing must succeed before its paths are reconciled.
    New or edited children restore missing parents. Folder creation runs parent first and removal runs child first.
    A Depth:0 PROPFIND discovers capabilities without enumerating folder members. Servers advertising
    `sync-collection` use an initial REPORT snapshot and then incremental reports per folder.
@@ -171,8 +173,9 @@ location when running an unpacked build. The installer provides a stable locatio
 5. Transfer snapshots and recovery copies need local disk space. There is no automatic cache quota or recovery cleanup.
    The desktop queues locked files and retries temporary failures after 2, 4 and 8 seconds, unless a normal
    sync checks them sooner. An unreadable file does not stop unrelated transfers or deletions.
-   A new unreadable file can be a rename, so remote originals of matching or unknown size are retained until
-   it can be checked. Failed transfers defer deletions to protect originals during renames. Remaining failures retry on subsequent polls.
+   Windows rename notifications link both paths for retries. Axes also records NTFS file IDs to recognize a
+   renamed file after restart, even if its length has changed. If identity is unavailable during a lock, Axes
+   conservatively defers deletion. Failed transfers retry on subsequent polls.
    Interrupted file transfers restart from the beginning. Hydration stages
    a whole remote file before transferring its bytes to Windows; downloads are not streamed directly from the server.
 6. A remote change between polling and opening can fail that open. The desktop requests a metadata refresh when

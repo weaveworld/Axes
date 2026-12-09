@@ -35,6 +35,7 @@ internal sealed class WebDavServer : IAsyncDisposable
     public bool FailListing { get; set; }
     public bool FailPut { get; set; }
     public bool DropPutResponse { get; set; }
+    public bool PartialDownload { get; set; }
     public bool TruncateDownload { get; set; }
     public bool OmitETags { get; set; }
     public bool WeakETags { get; set; }
@@ -287,6 +288,13 @@ internal sealed class WebDavServer : IAsyncDisposable
                 }
                 if (!OmitETags)
                     context.Response.Headers.ETag = (WeakETags ? "W/" : "") + file.ETag;
+                if (PartialDownload)
+                {
+                    context.Response.StatusCode = 206;
+                    context.Response.Headers.ContentRange = $"bytes 0-3/{Encoding.UTF8.GetByteCount(file.Content)}";
+                    await context.Response.WriteAsync(file.Content[..4]);
+                    return;
+                }
                 if (TruncateDownload)
                 {
                     context.Response.ContentLength = Encoding.UTF8.GetByteCount(file.Content) + 10;

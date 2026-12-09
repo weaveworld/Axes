@@ -10,7 +10,7 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
 3. Keep files or folders offline, or free local space. Pinned files, unsent edits and retained copies of
    remotely deleted files are excluded from the automatic 512 MiB cache budget.
 4. Browse Axes connections in other apps through Android's Storage Access Framework (`DocumentsProvider`).
-   Read descriptors download on their first read. Writable descriptors queue edits on successful close.
+   Read descriptors resolve one file on the first size query or read. Writable descriptors queue edits on successful close.
    The provider reports the size of unsent edits even when the server still has an older version.
 5. Sync changes using RFC 6578 `sync-collection`, with token expiry recovery, pagination and a `PROPFIND`
    fallback, including servers that return HTML for unsupported REPORT requests. Incomplete listings fail
@@ -68,8 +68,8 @@ document provider. Its address is passed as a runtime instrumentation argument, 
    explicit queued operation, never an inference from a missing cache file. Remote deletion releases unused
    names. If a deleted file reappears, its retained local bytes remain accessible under a separate name.
 3. `files/pending` holds immutable upload payloads. `files/edits` holds editor working copies and their
-   captured base versions. After restart, ordinary in-place edits can resume from their journal. An interrupted
-   replacement or a failed editor close leaves the original intact. Nonempty partial writes appear as separate
+   captured base versions. After restart, only a journal marked complete by a successful close can resume an upload.
+   Interrupted edits and failed closes leave the original intact. Nonempty partial writes appear as separate
    local recovery copies. A successful close can intentionally save an empty file. Damaged journals are isolated
    so other files stay accessible.
 4. Replacements, deletes and renames require strong ETags. New uploads use `If-None-Match: *`. A stale

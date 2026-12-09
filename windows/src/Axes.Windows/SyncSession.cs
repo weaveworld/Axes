@@ -43,6 +43,7 @@ public sealed class SyncSession : IAsyncDisposable
     private bool manual;
     private bool rescan;
     private HashSet<string> changed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> renames = new(StringComparer.OrdinalIgnoreCase);
     private long readyAt;
     private CancellationTokenSource? polling;
 
@@ -54,6 +55,7 @@ public sealed class SyncSession : IAsyncDisposable
         {
             if (cancellation.IsCancellationRequested || rescan)
                 return;
+            string? source = null;
             foreach (var name in args is RenamedEventArgs rename ? new[] { rename.OldName, args.Name } : [args.Name])
             {
                 var path = name!.Replace('\\', '/');
@@ -62,6 +64,14 @@ public sealed class SyncSession : IAsyncDisposable
                     continue;
                 if (changed.Count == 0)
                     polling?.CancelAfter(1000);
+                if (source is not null)
+                {
+                    // Preserve the link even if an editor replaces the destination with a different NTFS file.
+                    foreach (var old in renames.Keys.Where(k => renames[k].Equals(source, StringComparison.OrdinalIgnoreCase)).ToArray())
+                        renames[old] = path;
+                    renames[source] = path;
+                }
+                source = path;
                 changed.Add(path);
                 queued.Add(path);
                 readyAt = Environment.TickCount64 + 1000;
@@ -158,6 +168,7 @@ public sealed class SyncSession : IAsyncDisposable
                 while (!cancellation.IsCancellationRequested)
                 {
                     HashSet<string>? paths = null;
+                    Dictionary<string, string>? moves = null;
                     long delay;
                     lock (wake)
                     {
@@ -191,6 +202,19 @@ public sealed class SyncSession : IAsyncDisposable
                                 if (!manual && !rescan && !interrupted && status.LastSync is not null)
                                     polling = new CancellationTokenSource();
                             }
+                            if (renames.Count > 0)
+                            {
+                                moves = new(renames, StringComparer.OrdinalIgnoreCase);
+                                // Retrying a destination must also finish the deferred deletion of its old name.
+                                if (paths is not null)
+                                    foreach (var (old, target) in moves)
+                                        if (paths.Contains(old) || paths.Contains(target) ||
+                                            paths.Any(p => p.StartsWith(target + "/", StringComparison.OrdinalIgnoreCase)))
+                                        {
+                                            paths.Add(old);
+                                            paths.Add(target);
+                                        }
+                            }
                             manual = rescan = false;
                         }
                     }
@@ -204,10 +228,16 @@ public sealed class SyncSession : IAsyncDisposable
                         status = status with { Phase = "Checking for changes" };
                         failures.Clear();
                         var result = await engine.SyncOnceAsync(cancellation.Token, paths, polling?.Token ?? default,
-                            backgroundPoll: polling is not null);
+                            backgroundPoll: polling is not null, renames: moves);
                         var pending = engine.State.ReadPending();
                         lock (wake)
                         {
+                            if (moves is not null)
+                                foreach (var (old, target) in moves)
+                                    if ((paths is null || paths.Contains(old)) && renames.GetValueOrDefault(old) == target &&
+                                        !pending.Keys.Any(p => p.Equals(target, StringComparison.OrdinalIgnoreCase) ||
+                                            p.StartsWith(target + "/", StringComparison.OrdinalIgnoreCase)))
+                                        renames.Remove(old);
                             queued.Clear();
                             queued.UnionWith(changed);
                             queued.UnionWith(pending.Keys);

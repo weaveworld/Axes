@@ -197,6 +197,67 @@ public sealed class SyncTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PartialResponseNeverReplacesTheLocalFileOrAdvancesItsBaseline()
+    {
+        var path = Path.Combine(localFolder, "note");
+        File.WriteAllText(path, "original");
+        await engine.SyncOnceAsync();
+        var baseline = engine.State.ReadFiles()["note"];
+        server.Files["note"] = new ServerFile("full-content");
+        server.PartialDownload = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal("original", File.ReadAllText(path));
+        Assert.Equal(baseline, engine.State.ReadFiles()["note"]);
+        Assert.Single(engine.State.ReadPending());
+        server.PartialDownload = false;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("full-content", File.ReadAllText(path));
+        Assert.Empty(engine.State.ReadPending());
+    }
+
+    [Theory]
+    [InlineData("original")]
+    [InlineData("third revision")]
+    public async Task LocalRevisionAfterLostPutSurvivesVerificationFailureAndRestart(string latest)
+    {
+        var path = Path.Combine(localFolder, "note");
+        File.WriteAllText(path, "original");
+        await engine.SyncOnceAsync();
+        File.WriteAllText(path, "changed");
+        server.DropPutResponse = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal("changed", server.Files["note"].Content);
+        File.WriteAllText(path, latest);
+        server.FailGetPath = "note";
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        Assert.Equal("changed", File.ReadAllText(engine.State.ReadPending()["note"].Payload!));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.FailGetPath = null;
+        Assert.Equal(new SyncResult(1, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal(latest, server.Files["note"].Content);
+        Assert.Equal(latest, File.ReadAllText(path));
+        Assert.Empty(engine.State.ReadPending());
+        Assert.Empty(Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers")));
+    }
+
+    [Fact]
+    public async Task UndoAfterLostPutDoesNotOverwriteIndependentRemoteEdit()
+    {
+        var path = Path.Combine(localFolder, "note");
+        File.WriteAllText(path, "original");
+        await engine.SyncOnceAsync();
+        File.WriteAllText(path, "changed");
+        server.DropPutResponse = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        File.WriteAllText(path, "original");
+        server.Files["note"] = new ServerFile("later remote edit");
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("later remote edit", server.Files["note"].Content);
+        Assert.Equal("later remote edit", File.ReadAllText(path));
+    }
+
+    [Fact]
     public async Task LockedFileAllowsUnrelatedDeletesInBothDirections()
     {
         File.WriteAllText(Path.Combine(localFolder, "local.txt"), "local");
@@ -204,7 +265,8 @@ public sealed class SyncTests : IAsyncLifetime
         await engine.SyncOnceAsync();
         File.Delete(Path.Combine(localFolder, "local.txt"));
         server.Files.TryRemove("remote.txt", out _);
-        using var busy = File.Open(Path.Combine(localFolder, "busy"), FileMode.Create, FileAccess.Write, FileShare.None);
+        File.WriteAllText(Path.Combine(localFolder, "busy"), "other"); // Same length as the deleted file.
+        using var busy = File.Open(Path.Combine(localFolder, "busy"), FileMode.Open, FileAccess.Write, FileShare.None);
         Assert.Equal(new SyncResult(0, 0, 2, 0, 1), await engine.SyncOnceAsync());
         Assert.Empty(server.Files);
         Assert.False(File.Exists(Path.Combine(localFolder, "remote.txt")));
@@ -244,21 +306,48 @@ public sealed class SyncTests : IAsyncLifetime
         Assert.Equal(81, server.Requests.Count);
     }
 
-    [Fact]
-    public async Task UnreadableRenameKeepsOriginalUntilUpload()
+    [Theory]
+    [InlineData("")]
+    [InlineData(" and edit")]
+    public async Task UnreadableRenameKeepsOriginalUntilUpload(string edit)
     {
         var old = Path.Combine(localFolder, "old");
         var renamed = Path.Combine(localFolder, "new");
         File.WriteAllText(old, "preserve");
         await engine.SyncOnceAsync();
         File.Move(old, renamed);
+        File.AppendAllText(renamed, edit);
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
         using (File.Open(renamed, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
             Assert.Equal("preserve", server.Files["old"].Content);
         }
         await engine.SyncOnceAsync();
-        Assert.Equal("preserve", server.Files["new"].Content);
+        Assert.Equal("preserve" + edit, server.Files["new"].Content);
+        Assert.DoesNotContain("old", server.Files.Keys);
+    }
+
+    [Fact]
+    public async Task WatcherRenameProtectsOriginalWhenEditorReplacesTheDestination()
+    {
+        var old = Path.Combine(localFolder, "old");
+        var target = Path.Combine(localFolder, "new");
+        File.WriteAllText(old, "preserve");
+        await engine.SyncOnceAsync();
+        File.Move(old, target);
+        var replacement = Path.Combine(sandbox, "editor-save");
+        File.WriteAllText(replacement, "replaced file");
+        File.Move(replacement, target, true);
+        var moves = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["old"] = "new" };
+        using (File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal(1, (await engine.SyncOnceAsync(renames: moves)).Failed);
+            Assert.Equal("preserve", server.Files["old"].Content);
+        }
+        await engine.SyncOnceAsync(renames: moves);
+        Assert.Equal("replaced file", server.Files["new"].Content);
         Assert.DoesNotContain("old", server.Files.Keys);
     }
 

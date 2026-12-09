@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
 
 namespace Axes.Sync;
 
-public sealed record SyncedFile(string Path, string Hash, string? ETag);
+public sealed record SyncedFile(string Path, string Hash, string? ETag, string? FileId);
 public sealed record PendingChange(string Path, string Kind, string? Hash, string? Payload,
     int Attempts, string? Error);
 public sealed record SyncResult(int Uploaded, int Downloaded, int Deleted, int Conflicts, int Failed);
@@ -44,6 +44,7 @@ public sealed class SyncState : IDisposable
                 CREATE TABLE IF NOT EXISTS metadata (identity TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS files (
                     path TEXT PRIMARY KEY COLLATE PATH, hash TEXT NOT NULL, etag TEXT);
+                CREATE TABLE IF NOT EXISTS file_ids (path TEXT PRIMARY KEY COLLATE PATH, id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS directories (path TEXT PRIMARY KEY COLLATE PATH);
                 CREATE TABLE IF NOT EXISTS pending (
                     path TEXT PRIMARY KEY COLLATE PATH, kind TEXT NOT NULL, hash TEXT, payload TEXT,
@@ -188,12 +189,12 @@ public sealed class SyncState : IDisposable
     public Dictionary<string, SyncedFile> ReadFiles()
     {
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT path, hash, etag FROM files;";
+        command.CommandText = "SELECT path, hash, etag, id FROM files LEFT JOIN file_ids USING(path);";
         using var reader = command.ExecuteReader();
         var files = new Dictionary<string, SyncedFile>(StringComparer.OrdinalIgnoreCase);
         while (reader.Read())
             files.Add(reader.GetString(0), new SyncedFile(reader.GetString(0), reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2)));
+                reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
         return files;
     }
 
@@ -257,7 +258,7 @@ public sealed class SyncState : IDisposable
         PendingChanged?.Invoke(path, true);
     }
 
-    public void Complete(string path, string? hash, string? etag)
+    public void Complete(string path, string? hash, string? etag, string? fileId = null)
     {
         using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
@@ -272,6 +273,11 @@ public sealed class SyncState : IDisposable
             command.Parameters.AddWithValue("$hash", hash);
             command.Parameters.AddWithValue("$etag", (object?)etag ?? DBNull.Value);
         }
+        command.ExecuteNonQuery();
+        command.CommandText = fileId is null ? "DELETE FROM file_ids WHERE path = $path;" :
+            "INSERT OR REPLACE INTO file_ids VALUES ($path, $id);";
+        if (fileId is not null)
+            command.Parameters.AddWithValue("$id", fileId);
         command.ExecuteNonQuery();
         command.CommandText = "DELETE FROM pending WHERE path = $path;";
         command.ExecuteNonQuery();

@@ -305,7 +305,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             if (truncate) file.writeBytes(ByteArray(0)) else cached.copyTo(file)
             val lease = EditLease(file, id, document.contentEtag, document.contentHash)
             val journal = File(edits, "${file.name}.tmp")
-            journal.writeText(JSONObject().put("documentId", id).put("truncate", truncate)
+            journal.writeText(JSONObject().put("documentId", id)
                 .put("baseEtag", lease.baseEtag ?: JSONObject.NULL).put("baseHash", lease.baseHash ?: JSONObject.NULL).toString())
             check(journal.renameTo(File(edits, "${file.name}.json"))) { "Cannot record editor state" }
             openEditors.add(id)
@@ -316,10 +316,11 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun finishEdit(lease: EditLease, failed: Boolean = false) = withContext(Dispatchers.IO) {
         gate.withLock {
             val journal = File(edits, "${lease.file.name}.json")
-            val metadata = if (failed) File(edits, "${lease.file.name}.failed").also {
-                check(journal.renameTo(it)) { "Cannot record editor failure" }
-            } else journal
             try {
+                // Only a successful close authorizes upload, even for an editor that opened in read/write mode.
+                val metadata = if (failed) journal else File(edits, "${lease.file.name}.ready").also {
+                    check(journal.renameTo(it)) { "Cannot record completed edit" }
+                }
                 completeEdit(lease, failed)
                 metadata.delete()
             } finally { openEditors.remove(lease.documentId) }
@@ -350,7 +351,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
 
     private fun recoverEdits() {
         if (recovered) return
-        edits.listFiles().orEmpty().filter { it.extension == "json" || it.extension == "failed" }.forEach { metadata ->
+        edits.listFiles().orEmpty().filter { it.extension in setOf("json", "failed", "ready") }.forEach { metadata ->
             val json = try { JSONObject(metadata.readText()) } catch (_: org.json.JSONException) { null }
             val id = json?.optString("documentId")
             if (json == null || id.isNullOrEmpty()) {
@@ -362,7 +363,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             if (dao.document(id) != null && id !in openEditors) {
                 val lease = EditLease(file, id, json.optString("baseEtag").takeUnless { it.isEmpty() || it == "null" },
                     json.optString("baseHash").takeUnless { it.isEmpty() || it == "null" })
-                completeEdit(lease, metadata.extension == "failed" || json.optBoolean("truncate") || file.length() == 0L)
+                completeEdit(lease, incomplete = metadata.extension != "ready")
                 metadata.delete()
             }
         }

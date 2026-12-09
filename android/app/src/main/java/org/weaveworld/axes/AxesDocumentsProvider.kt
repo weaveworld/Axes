@@ -140,18 +140,20 @@ class AxesDocumentsProvider : DocumentsProvider() {
                 throw e
             }
         }
-        val document = runBlocking(Dispatchers.IO) { repository.dao.document(documentId) } ?: throw FileNotFoundException()
-        var file: RandomAccessFile? = null
+        // Size and reads must refer to one open file, including offline fallback and discarded edits.
+        val file = lazy {
+            signal?.throwIfCanceled()
+            RandomAccessFile(runBlocking { repository.cachedFile(documentId) }, "r")
+        }
         return context!!.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
             ParcelFileDescriptor.MODE_READ_ONLY, object : ProxyFileDescriptorCallback() {
-                override fun onGetSize(): Long = document.size
+                override fun onGetSize(): Long = file.value.length()
                 override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
                     signal?.throwIfCanceled()
-                    if (file == null) file = RandomAccessFile(runBlocking { repository.cachedFile(documentId) }, "r")
-                    file!!.seek(offset)
-                    return file!!.read(data, 0, size).coerceAtLeast(0)
+                    file.value.seek(offset)
+                    return file.value.read(data, 0, size).coerceAtLeast(0)
                 }
-                override fun onRelease() { file?.close() }
+                override fun onRelease() { if (file.isInitialized()) file.value.close() }
             }, io)
     }
 

@@ -109,6 +109,64 @@ class RepositoryTest {
                 </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
         } + "</d:multistatus>")
 
+    @Test fun readAfterDiscard() = runBlocking(Dispatchers.IO) {
+        files["note"] = "long original data" to "\"base\""
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Discard", server.url("/").toString(), "", "")
+        repo.pause(cid)
+        val id = repo.dao.documentAt(cid, "note")!!.id
+        try {
+            val edit = repo.beginEdit(id, true)
+            edit.file.writeText("one")
+            repo.finishEdit(edit)
+            repo.discardPending(id)
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${app.packageName}.documents", id)
+            val descriptor = app.contentResolver.openFileDescriptor(uri, "r")!!
+            val actual = android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                assertEquals(18L, descriptor.statSize)
+                it.bufferedReader().readText()
+            }
+            assertEquals("long original data", actual)
+        } finally { repo.removeConnection(cid) }
+    }
+
+    @Test fun interruptedReadWriteSave() = runBlocking(Dispatchers.IO) {
+        files["note"] = "long original data" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note")!!.id
+        val lease = repository.beginEdit(id, false)
+        java.io.RandomAccessFile(lease.file, "rw").use { it.setLength(0); it.writeBytes("partial") }
+        repository = Repository(context, database, CredentialVault(context))
+        repository.sync()
+        assertEquals("long original data", files["note"]!!.first)
+        val retained = database.dao().documents(connectionId).single { !it.remote }
+        assertEquals("partial", repository.cachedFile(retained.id).readText())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun staleReadOffline() = runBlocking(Dispatchers.IO) {
+        files["note"] = "long original data" to "\"base\""
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Stale", server.url("/").toString(), "", "")
+        val id = repo.dao.documentAt(cid, "note")!!.id
+        try {
+            repo.cachedFile(id)
+            files["note"] = "new" to "\"second\""
+            repo.refresh(cid, "")
+            repo.pause(cid)
+            failDownloads = true
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${app.packageName}.documents", id)
+            val descriptor = app.contentResolver.openFileDescriptor(uri, "r")!!
+            val actual = android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                assertEquals(18L, descriptor.statSize)
+                it.bufferedReader().readText()
+            }
+            assertEquals("long original data", actual)
+        } finally { repo.removeConnection(cid) }
+    }
+
     @Test fun uncommittedTruncationMustNotEraseServerFile() = runBlocking(Dispatchers.IO) {
         files["note.txt"] = "original content" to "\"base\""
         repository.refresh(connectionId, "")
@@ -294,12 +352,14 @@ class RepositoryTest {
         assertEquals("remote edit", repository.cachedFile(document.id).readText())
     }
 
-    @Test fun restartRecoversInterruptedEditorAndPendingUpload() = runBlocking(Dispatchers.IO) {
+    @Test fun restartRecoversConfirmedSaveAndPendingUpload() = runBlocking(Dispatchers.IO) {
         files["note.txt"] = "base" to "\"base\""
         repository.refresh(connectionId, "")
         val document = database.dao().documentAt(connectionId, "note.txt")!!
         val edit = repository.beginEdit(document.id, false)
         edit.file.writeText("recovered")
+        // Simulate process death after the successful close was recorded but before staging.
+        assertTrue(File(edit.file.path + ".json").renameTo(File(edit.file.path + ".ready")))
         database.close()
         database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
         repository = Repository(context, database, CredentialVault(context))
