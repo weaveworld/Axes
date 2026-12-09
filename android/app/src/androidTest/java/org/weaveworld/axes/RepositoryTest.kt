@@ -35,6 +35,7 @@ class RepositoryTest {
     private lateinit var connectionId: String
     private val files = ConcurrentHashMap<String, Pair<String, String>>()
     private val requests = mutableListOf<String>()
+    @Volatile private var rejectUploads = false
     @Volatile private var failDownloads = false
 
     @Before fun start() = runBlocking(Dispatchers.IO) {
@@ -48,6 +49,7 @@ class RepositoryTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.requestUrl!!.pathSegments.filter(String::isNotEmpty).joinToString("/")
                 synchronized(requests) { requests.add("${request.method} $path") }
+                if (request.method == "PUT" && rejectUploads) return MockResponse().setResponseCode(503)
                 val current = files[path]
                 return when (request.method) {
                     "PROPFIND" -> {
@@ -97,7 +99,9 @@ class RepositoryTest {
     }
 
     private fun listing(paths: List<String>): MockResponse = MockResponse().setResponseCode(207).setBody(
-        "<d:multistatus xmlns:d='DAV:'>" + paths.joinToString("") { path ->
+        """<d:multistatus xmlns:d='DAV:'><d:response><d:href>/</d:href><d:propstat><d:prop>
+            <d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat></d:response>""" + paths.joinToString("") { path ->
             val file = files[path]!!
             val href = server.url("/").newBuilder().addPathSegment(path).build().encodedPath
             """<d:response><d:href>$href</d:href><d:propstat><d:prop><d:resourcetype/>
@@ -105,6 +109,201 @@ class RepositoryTest {
                 </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
         } + "</d:multistatus>")
 
+    @Test fun readAfterDiscard() = runBlocking(Dispatchers.IO) {
+        files["note"] = "long original data" to "\"base\""
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Discard", server.url("/").toString(), "", "")
+        repo.pause(cid)
+        val id = repo.dao.documentAt(cid, "note")!!.id
+        try {
+            val edit = repo.beginEdit(id, true)
+            edit.file.writeText("one")
+            repo.finishEdit(edit)
+            repo.discardPending(id)
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${app.packageName}.documents", id)
+            val descriptor = app.contentResolver.openFileDescriptor(uri, "r")!!
+            val actual = android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                assertEquals(18L, descriptor.statSize)
+                it.bufferedReader().readText()
+            }
+            assertEquals("long original data", actual)
+        } finally { repo.removeConnection(cid) }
+    }
+
+    @Test fun interruptedReadWriteSave() = runBlocking(Dispatchers.IO) {
+        files["note"] = "long original data" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note")!!.id
+        val lease = repository.beginEdit(id, false)
+        java.io.RandomAccessFile(lease.file, "rw").use { it.setLength(0); it.writeBytes("partial") }
+        repository = Repository(context, database, CredentialVault(context))
+        repository.sync()
+        assertEquals("long original data", files["note"]!!.first)
+        val retained = database.dao().documents(connectionId).single { !it.remote }
+        assertEquals("partial", repository.cachedFile(retained.id).readText())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun staleReadOffline() = runBlocking(Dispatchers.IO) {
+        files["note"] = "long original data" to "\"base\""
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Stale", server.url("/").toString(), "", "")
+        val id = repo.dao.documentAt(cid, "note")!!.id
+        try {
+            repo.cachedFile(id)
+            files["note"] = "new" to "\"second\""
+            repo.refresh(cid, "")
+            repo.pause(cid)
+            failDownloads = true
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${app.packageName}.documents", id)
+            val descriptor = app.contentResolver.openFileDescriptor(uri, "r")!!
+            val actual = android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                assertEquals(18L, descriptor.statSize)
+                it.bufferedReader().readText()
+            }
+            assertEquals("long original data", actual)
+        } finally { repo.removeConnection(cid) }
+    }
+
+    @Test fun uncommittedTruncationMustNotEraseServerFile() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "original content" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note.txt")!!.id
+        repository.beginEdit(id, true)
+        // The editor never writes or successfully closes; reconstruct the repository as after process death.
+        repository = Repository(context, database, CredentialVault(context))
+        repository.sync()
+        assertEquals("An unclosed writer must not erase the server version", "original content", files["note.txt"]!!.first)
+    }
+
+    @Test fun interruptedReplacementIsLocalOnlyAndSuccessfulEmptySaveIsAllowed() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "original" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note.txt")!!.id
+        repository.beginEdit(id, true).file.writeText("unfinished")
+        repository = Repository(context, database, CredentialVault(context))
+        assertTrue(repository.sync())
+        assertEquals("original", files["note.txt"]!!.first)
+        val recovered = database.dao().documents(connectionId).single { !it.remote }
+        assertEquals("unfinished", repository.cachedFile(recovered.id).readText())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+        repository.finishEdit(repository.beginEdit(id, true))
+        assertTrue(repository.sync())
+        assertEquals("", files["note.txt"]!!.first)
+    }
+
+    @Test fun recreatedRemotePathPreservesRetainedBytes() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "first" to "\"one\""
+        repository.refresh(connectionId, "")
+        val old = database.dao().documentAt(connectionId, "note.txt")!!
+        repository.cachedFile(old.id)
+        files.clear()
+        assertTrue(repository.sync())
+        files["note.txt"] = "second" to "\"two\""
+        assertTrue(repository.sync())
+        val replacement = database.dao().documentAt(connectionId, "note.txt")!!
+        assertNotEquals(old.id, replacement.id)
+        assertEquals("second", repository.cachedFile(replacement.id).readText())
+        assertEquals("first", repository.cachedFile(old.id).readText())
+        assertFalse(database.dao().document(old.id)!!.remote)
+    }
+
+    @Test fun pendingRenameCannotReplaceANewLocalUpload() = runBlocking(Dispatchers.IO) {
+        files["old"] = "original" to "\"one\""
+        repository.refresh(connectionId, "")
+        val old = database.dao().documentAt(connectionId, "old")!!
+        repository.rename(old.id, "new")
+        val source = File(context.filesDir, "new").apply { writeText("local") }
+        val id = repository.importFile(connectionId, "", "new", source)
+        rejectUploads = true
+        assertFalse(repository.sync())
+        assertEquals("local", repository.cachedFile(id).readText())
+        assertEquals("original", files["old"]!!.first)
+        assertEquals(2, database.dao().operations(connectionId).size)
+        assertNotNull(database.dao().connection(connectionId)!!.error)
+        assertEquals(0L, database.dao().connection(connectionId)!!.lastSync)
+    }
+
+    @Test fun deletedUncachedNameCanBeReused() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "old" to "\"base\""
+        repository.refresh(connectionId, "")
+        files.remove("note.txt")
+        repository.refresh(connectionId, "")
+        val source = File(context.filesDir, "new").apply { writeText("replacement") }
+        repository.importFile(connectionId, "", "note.txt", source)
+        assertTrue(repository.sync())
+        assertEquals("replacement", files["note.txt"]!!.first)
+    }
+
+    @Test fun metadataRefreshMustKeepDirtyFileLength() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note.txt")!!.id
+        val edit = repository.beginEdit(id, false)
+        edit.file.writeText("local content longer than remote")
+        repository.finishEdit(edit)
+        repository.refresh(connectionId, "")
+        assertEquals("Dirty metadata must describe the local bytes", 32L, database.dao().document(id)!!.size)
+    }
+
+    @Test fun providerMustReadWholeUnsynchronizedFile() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "base" to "\"base\""
+        rejectUploads = true
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Provider length", server.url("/").toString(), "", "")
+        val id = repo.dao.documentAt(cid, "note.txt")!!.id
+        try {
+            val edit = repo.beginEdit(id, false)
+            val text = "local content longer than remote"
+            edit.file.writeText(text)
+            repo.finishEdit(edit)
+            repo.sync()
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${app.packageName}.documents", id)
+            val size = app.contentResolver.openFileDescriptor(uri, "r")!!.use { it.statSize }
+            val actual = app.contentResolver.openInputStream(uri)!!.use { it.bufferedReader().readText() }
+            assertEquals("Read descriptor truncated unsynchronized content", text, actual)
+            assertEquals(text.length.toLong(), size)
+        } finally {
+            repo.discardPending(id); repo.removeConnection(cid)
+        }
+    }
+
+    @Test fun failedProviderCloseMustNotQueueUpload() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "original" to "\"base\""
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Failed close", server.url("/").toString(), "", "")
+        repo.pause(cid)
+        val id = repo.dao.documentAt(cid, "note.txt")!!.id
+        try {
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${app.packageName}.documents", id)
+            val descriptor = app.contentResolver.openFileDescriptor(uri, "wt")!!
+            java.io.FileOutputStream(descriptor.fileDescriptor).apply { write("partial".toByteArray()); flush() }
+            descriptor.closeWithError("Editor could not finish saving")
+            withTimeout(5_000) {
+                while (repo.dao.documents(cid).none { it.id != id && !it.remote && it.cached }) kotlinx.coroutines.delay(20)
+            }
+            val retained = repo.dao.documents(cid).single { it.id != id }
+            assertEquals("partial", repo.cachedFile(retained.id).readText())
+            assertEquals("original", repo.cachedFile(id).readText())
+            assertTrue("Failed descriptor close queued a partial upload", repo.dao.operations(cid).isEmpty())
+        } finally {
+            repo.discardPending(id); repo.removeConnection(cid)
+        }
+    }
+
+    @Test fun tornEditJournalMustNotBlockUnrelatedCachedFiles() = runBlocking(Dispatchers.IO) {
+        files["note.txt"] = "original" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "note.txt")!!.id
+        repository.cachedFile(id)
+        File(context.filesDir, "edits/torn.json").writeText("{\"documentId\":")
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals("original", repository.cachedFile(id).readText())
+    }
     @Test fun uploadDownloadPinEvictRenameAndDelete() = runBlocking(Dispatchers.IO) {
         val source = File(context.filesDir, "source").apply { writeText("first") }
         val id = repository.importFile(connectionId, "", "file.txt", source)
@@ -153,12 +352,14 @@ class RepositoryTest {
         assertEquals("remote edit", repository.cachedFile(document.id).readText())
     }
 
-    @Test fun restartRecoversInterruptedEditorAndPendingUpload() = runBlocking(Dispatchers.IO) {
+    @Test fun restartRecoversConfirmedSaveAndPendingUpload() = runBlocking(Dispatchers.IO) {
         files["note.txt"] = "base" to "\"base\""
         repository.refresh(connectionId, "")
         val document = database.dao().documentAt(connectionId, "note.txt")!!
         val edit = repository.beginEdit(document.id, false)
         edit.file.writeText("recovered")
+        // Simulate process death after the successful close was recorded but before staging.
+        assertTrue(File(edit.file.path + ".json").renameTo(File(edit.file.path + ".ready")))
         database.close()
         database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
         repository = Repository(context, database, CredentialVault(context))

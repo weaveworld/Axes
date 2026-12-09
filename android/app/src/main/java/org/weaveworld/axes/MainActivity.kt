@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -273,7 +274,8 @@ class MainActivity : ComponentActivity() {
                                     val (icon, label, tint) = when {
                                         document.error != null -> Triple(Icons.Outlined.ErrorOutline, "Error", MaterialTheme.colorScheme.error)
                                         document.dirty -> Triple(Icons.Outlined.Sync, "Waiting to upload", MaterialTheme.colorScheme.primary)
-                                        document.pinned -> Triple(Icons.Filled.CheckCircle, "Kept offline", MaterialTheme.colorScheme.secondary)
+                                        document.pinned && (document.directory || document.cached && !document.stale) -> Triple(Icons.Filled.CheckCircle, "Kept offline", MaterialTheme.colorScheme.secondary)
+                                        document.pinned -> Triple(Icons.Outlined.Sync, "Waiting for offline copy", MaterialTheme.colorScheme.primary)
                                         document.cached -> Triple(Icons.Outlined.CheckCircle, "Cached", MaterialTheme.colorScheme.secondary)
                                         else -> Triple(Icons.Outlined.CloudQueue, "Online", MaterialTheme.colorScheme.primary)
                                     }
@@ -326,7 +328,7 @@ class MainActivity : ComponentActivity() {
             Text(document.name, Modifier.padding(24.dp, 8.dp), style = MaterialTheme.typography.titleLarge)
             if (operations.any { it.documentId == document.id }) ListItem(
                 modifier = Modifier.clickable { selected = null; discard = document },
-                headlineContent = { Text("Discard pending changes") }, leadingContent = { Icon(Icons.Outlined.Undo, null) })
+                headlineContent = { Text("Discard pending changes") }, leadingContent = { Icon(Icons.AutoMirrored.Outlined.Undo, null) })
             if (!document.directory) {
                 ListItem(modifier = Modifier.clickable { selected = null; open(document, false) }, headlineContent = { Text("Open") }, leadingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) })
                 ListItem(modifier = Modifier.clickable { selected = null; open(document, true) }, headlineContent = { Text("Edit in another app") }, leadingContent = { Icon(Icons.Outlined.Edit, null) })
@@ -364,11 +366,11 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
             OutlinedTextField(url, { url = it }, label = { Text("Folder URL") }, placeholder = { Text("https://dav.example.com/files/") }, singleLine = true, readOnly = initial != null)
-            OutlinedTextField(user, { user = it }, label = { Text("Username (optional)") }, singleLine = true)
+            OutlinedTextField(user, { user = it }, label = { Text("Username (optional)") }, singleLine = true, readOnly = initial != null)
             OutlinedTextField(password, { password = it }, label = { Text("Password (optional)") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation())
             Text("Use HTTPS for authenticated connections. Passwords are protected by Android Keystore.", style = MaterialTheme.typography.bodySmall)
-            if (initial != null) Text("Enter the password again to update this connection. Empty username and password use anonymous access.", style = MaterialTheme.typography.bodySmall)
+            if (initial != null) Text("Enter the password again to update this connection. Add a separate connection for another account.", style = MaterialTheme.typography.bodySmall)
             if (connecting) LinearProgressIndicator(Modifier.fillMaxWidth())
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }

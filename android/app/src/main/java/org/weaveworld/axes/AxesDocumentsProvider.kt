@@ -109,7 +109,8 @@ class AxesDocumentsProvider : DocumentsProvider() {
                     AndroidDocument.FLAG_SUPPORTS_WRITE or AndroidDocument.FLAG_SUPPORTS_DELETE or AndroidDocument.FLAG_SUPPORTS_RENAME
                 AndroidDocument.COLUMN_SUMMARY -> when {
                     document.dirty -> "Waiting to upload"
-                    document.pinned -> "Available offline"
+                    document.pinned && document.cached && !document.stale -> "Available offline"
+                    document.pinned -> "Waiting for offline copy"
                     document.cached -> "Cached"
                     else -> "Online"
                 }
@@ -121,30 +122,38 @@ class AxesDocumentsProvider : DocumentsProvider() {
     override fun openDocument(documentId: String, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
         signal?.throwIfCanceled()
         if ('w' in mode) {
-            val lease = runBlocking { repository.beginEdit(documentId, 't' in mode) }
-            return ParcelFileDescriptor.open(lease.file, ParcelFileDescriptor.parseMode(mode), io) { error ->
-                scope.launch {
-                    try { repository.finishEdit(lease) } catch (e: Exception) {
-                        repository.dao.document(documentId)?.let {
-                            repository.dao.put(Event(connectionId = it.connectionId,
-                                message = "Edit retained for recovery: ${error?.message ?: e.message}", error = true))
+            val flags = ParcelFileDescriptor.parseMode(mode)
+            val lease = runBlocking { repository.beginEdit(documentId, flags and ParcelFileDescriptor.MODE_TRUNCATE != 0) }
+            try {
+                return ParcelFileDescriptor.open(lease.file, flags, io) { error ->
+                    scope.launch {
+                        try { repository.finishEdit(lease, failed = error != null) } catch (e: Exception) {
+                            repository.dao.document(documentId)?.let {
+                                repository.dao.put(Event(connectionId = it.connectionId,
+                                    message = "Edit retained for recovery: ${error?.message ?: e.message}", error = true))
+                            }
                         }
                     }
                 }
+            } catch (e: Exception) {
+                runBlocking { repository.finishEdit(lease, failed = true) }
+                throw e
             }
         }
-        val document = runBlocking(Dispatchers.IO) { repository.dao.document(documentId) } ?: throw FileNotFoundException()
-        var file: RandomAccessFile? = null
+        // Size and reads must refer to one open file, including offline fallback and discarded edits.
+        val file = lazy {
+            signal?.throwIfCanceled()
+            RandomAccessFile(runBlocking { repository.cachedFile(documentId) }, "r")
+        }
         return context!!.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
             ParcelFileDescriptor.MODE_READ_ONLY, object : ProxyFileDescriptorCallback() {
-                override fun onGetSize(): Long = document.size
+                override fun onGetSize(): Long = file.value.length()
                 override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
                     signal?.throwIfCanceled()
-                    if (file == null) file = RandomAccessFile(runBlocking { repository.cachedFile(documentId) }, "r")
-                    file!!.seek(offset)
-                    return file!!.read(data, 0, size).coerceAtLeast(0)
+                    file.value.seek(offset)
+                    return file.value.read(data, 0, size).coerceAtLeast(0)
                 }
-                override fun onRelease() { file?.close() }
+                override fun onRelease() { if (file.isInitialized()) file.value.close() }
             }, io)
     }
 

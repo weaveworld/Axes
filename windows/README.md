@@ -8,10 +8,10 @@ No rclone, WinFsp or Visual Studio installation is required.
 ## Included
 
 1. Multiple independent WebDAV connections, each with a separate local folder and its own synchronization state.
-2. Recursive, two-way file synchronization using PROPFIND, GET, PUT, MKCOL and DELETE.
+2. Recursive, two-way file and folder synchronization using PROPFIND, GET, PUT, MKCOL and DELETE.
 3. SQLite baselines and a persistent pending queue. Changed local files are staged before contacting the server.
 4. Conditional writes/deletes to detect remote changes, requiring the server to enforce preconditions atomically.
-5. Conflict copies, recovery files, restart reconciliation and retries on subsequent polling passes.
+5. Conflict copies, recovery files, restart reconciliation and individual retries for temporary file failures.
 6. File/folder exclusions, a single-pass command, continuous polling and a read-only status command.
 7. WPF settings and status window, independent server sessions, pause/resume, activity/errors and a notification-area icon.
 8. Password storage in Windows Credential Manager, separate from the settings file and synchronization database.
@@ -50,12 +50,18 @@ dotnet run --project src/Axes.Desktop -c Release
 3. Use Explorer's **Always keep on this device** to pin files or folders, or **Free up space** to remove cached bytes
    while keeping the names. The desktop window also offers these actions for individual files.
    Unsynchronized local changes cannot be evicted.
-4. **Sync now** requests a pass immediately; **Pause** suspends polling after the current pass. Opening an online-only
-   file can still download it while polling is paused. Closing the window keeps the application in the notification area;
+4. The desktop watches local changes and batches them after about one quiet second. It checks the changed paths,
+   their parents and any changed subtrees. Periodic checks catch missed events and remote edits.
+   **Sync now** requests a full pass. **Pause** suspends automatic checks after the current pass. Opening an online-only
+   file can still download it while paused. Closing the window keeps the application in the notification area;
    use **Exit** in the window or tray menu to stop it.
-   A left click on the tray icon shows or hides the window; right click opens its menu.
+   A left click on the tray icon shows or hides the window. Right click opens its menu.
+   The tray badge indicates checking, syncing, pause or an error. Hover for totals across servers.
+   The window shows the number of pending paths and the active transfer's filename and byte count. The progress bar shows
+   a percentage when the size is known. After a PUT, Axes reads the uploaded file back to verify its hash.
 5. Settings live in `%LOCALAPPDATA%\Axes\settings.json`. Passwords live in Windows Credential Manager under
-   `Axes/<credential-id>`; JSON stores only the reference. An empty password field keeps the saved password.
+   `Axes/<credential-id>`; JSON stores only the reference. An empty password field keeps the saved password
+   only for the same scheme, host, port and username.
    Replacement credentials are staged separately and the running connection changes only after settings are saved.
    A failed save keeps the previous configuration, connection and password. Anonymous access removes the old password
    after saving succeeds.
@@ -110,16 +116,25 @@ location when running an unpacked build. The installer provides a stable locatio
 
 ## Synchronization rules
 
-1. The first pass merges existing local and remote files. Matching content is adopted without an upload.
-   Existing files absent from the other side are copied there; their absence is not treated as a deletion.
+1. The first pass merges existing local and remote files and folders, including empty folders. Matching content
+   is adopted without an upload. On upgrade, folders are first recorded when present on both sides.
 2. After a successful baseline exists, a change on one side propagates to the other. Deletions propagate too.
-   Only tracked files can cause deletion; directory listings must complete successfully before reconciliation.
+   Only a tracked item or a verified in-flight upload can cause deletion.
+   If a PUT response is lost and the local file disappears, Axes compares the remote bytes with the upload snapshot
+   before conditionally deleting the matching version. A different remote edit is kept.
+   If a later local edit or undo supersedes an unconfirmed PUT, Axes verifies the server bytes before retrying.
+   Whole-file downloads reject partial responses and leave the last synchronized version intact. A listing must succeed before its paths are reconciled.
+   New or edited children restore missing parents. Folder creation runs parent first and removal runs child first.
    A Depth:0 PROPFIND discovers capabilities without enumerating folder members. Servers advertising
    `sync-collection` use an initial REPORT snapshot and then incremental reports per folder.
    Tokens and the corresponding remote tree are saved atomically in SQLite, so restart recovery can replay changes
    even after the server reports no further updates. Expired tokens trigger a fresh collection snapshot.
    Paginated reports are accumulated before reconciliation; unsupported servers use recursive PROPFIND.
-   Changing exclusions rebuilds the filtered remote snapshot. Synchronization still polls the server.
+   Up to four sibling collections are checked concurrently. Targeted checks never advance the saved tokens.
+   Changing exclusions rebuilds the filtered remote snapshot. The desktop polls independently of local events.
+   For idle desktop connections with more than 64 subfolders and strong file ETags, each background poll checks
+   the root and a rotating batch of subfolders. Every subfolder is checked within four successful idle polls.
+   Detected changes trigger a full walk before reconciliation. Startup and **Sync now** always check the whole tree.
    Metadata caches from earlier builds are refreshed once; file baselines and queued transfers are retained.
 3. When both sides edit a file differently, the remote version occupies the original path. The current local version
    is copied beside it as `name (conflict <unique-id>).ext` and is uploaded on the next pass.
@@ -135,25 +150,33 @@ location when running an unpacked build. The installer provides a stable locatio
    Excluding a folder leaves existing copies and baselines intact; it does not delete either side.
    Pending operations under an excluded path are retained but are not executed while excluded.
 8. Each local root reserves `.axes-sync` for its database, lock, transfer snapshots and recovery files.
-   It is never synchronized. Do not edit or remove it while the client is running. A folder lock prevents two writers
+   It is never synchronized. Axes rejects junctions and symbolic links in these storage locations.
+   Startup cleanup removes only unreferenced Axes transfer snapshots. Do not edit this folder while Axes runs. A folder lock prevents two writers
    using the same root; the database also rejects reassignment to a different remote URL or account.
 
 ## Current boundaries
 
-1. The client polls both sides. Ordinary/dirty local files are hashed; unchanged Cloud Files placeholders use Windows'
-   in-sync state without downloading their contents. It does not yet use filesystem notifications,
-   parallel transfers within a connection or resumable/chunked transfers.
+1. The CLI's `watch` command polls both sides. The desktop also uses Windows filesystem notifications.
+   Ordinary or dirty files are hashed. Unchanged Cloud Files placeholders use Windows' in-sync state without
+   downloading their contents. File transfers within one connection are sequential and do not support resuming.
 2. Strong ETags are required to overwrite or delete remote files safely. Servers without them can be read and
    accept new files, but unsafe updates/deletions remain pending with an error. Weak/missing ETags require full reads
    to detect remote content changes. Servers must enforce HTTP preconditions atomically with the write or deletion;
    client-side checks cannot prevent lost updates if a server permits simultaneous writers past the same precondition.
-3. This stage synchronizes file content and displays remote directories. Local empty-directory synchronization,
-   directory deletion, timestamp preservation, directory metadata, ACLs,
-   WebDAV locks, case-only renames and alternative authentication methods are outside this stage.
+3. WebDAV DELETE is recursive. Axes requests an exclusive, infinite-depth write lock on the remote folder,
+   checks for children including exclusions with an unfiltered Depth:1 PROPFIND, then sends DELETE with the lock
+   token. Servers must enforce the lock and the If header. If locking is unavailable, Axes leaves the folder
+   on the server and reports the error. Timestamp preservation, directory metadata, ACLs, case-only renames and
+   alternative authentication methods are outside this stage.
 4. Symbolic links/junctions, Windows-incompatible remote names, case-colliding remote paths and file/directory
    type conflicts stop the affected pass instead of guessing how to map them.
 5. Transfer snapshots and recovery copies need local disk space. There is no automatic cache quota or recovery cleanup.
-   Retry occurs on the next polling pass; an interrupted file transfer restarts from the beginning. Hydration stages
+   The desktop queues locked files and retries temporary failures after 2, 4 and 8 seconds, unless a normal
+   sync checks them sooner. An unreadable file does not stop unrelated transfers or deletions.
+   Windows rename notifications link both paths for retries. Axes also records NTFS file IDs to recognize a
+   renamed file after restart, even if its length has changed. If identity is unavailable during a lock, Axes
+   conservatively defers deletion. Failed transfers retry on subsequent polls.
+   Interrupted file transfers restart from the beginning. Hydration stages
    a whole remote file before transferring its bytes to Windows; downloads are not streamed directly from the server.
 6. A remote change between polling and opening can fail that open. The desktop requests a metadata refresh when
    synchronization is active. If paused, use **Sync now** or **Resume**, then retry opening after synchronization
@@ -201,7 +224,8 @@ before sharing; the `windows/artifacts` directory is gitignored.
 2. Windows checks use the real Cloud Files driver and Windows Credential Manager. They verify metadata-only
    placeholders, repeated polling without hydration, file/folder policies, ordinary file opening, dirty-file protection,
    open-file sharing and retries, conflicts, renames, remote updates, deletion, reconnecting persisted placeholders,
-   cancellation of stalled downloads, pause/manual-sync behavior, swapped placeholders and edits/deletions during uploads.
+   cancellation of stalled downloads, automatic local file and folder changes, pause/manual-sync behavior,
+   swapped placeholders and edits/deletions during uploads.
    Cleanup removes test registrations and credentials on normal completion and attempts it on failure.
    Reports are written to `windows/artifacts/windows-checks/*.json`.
 

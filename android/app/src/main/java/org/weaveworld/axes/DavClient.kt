@@ -55,22 +55,25 @@ class DavClient(url: String, private val username: String, private val password:
         val deleted = linkedSetOf<String>()
         val seen = hashSetOf<String>()
         var full = previousToken == null
+        var restarted = false
         while (true) {
             val escaped = token.orEmpty().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             val report = """<d:sync-collection xmlns:d="DAV:"><d:sync-token>$escaped</d:sync-token>
                 <d:sync-level>1</d:sync-level><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/>
                 <d:getlastmodified/></d:prop></d:sync-collection>""".trimIndent()
             http.newCall(request(path, true).method("REPORT", report.toRequestBody(XML)).build()).execute().use { response ->
-                val xml = parse(response.body?.string().orEmpty())
-                if (response.code in listOf(405, 501)) return propfind(path)
-                if (response.code == 403 && token != null && xml.contains("valid-sync-token")) {
+                if (response.code == 405 || response.code == 501) return propfind(path)
+                if (response.code == 403 && !restarted && token != null &&
+                    parse(response.body!!.string()).contains("valid-sync-token")) {
+                    restarted = true
                     token = null; full = true; entries.clear(); deleted.clear(); seen.clear()
                 } else {
                     if (response.code != 207) throw DavException(response.code, "DAV synchronization failed")
-                    val page = listing(xml, path)
+                    val xml = parse(response.body!!.string())
+                    val page = listing(xml, path, report = true)
                     page.entries.forEach { entries[it.path] = it; deleted.remove(it.path) }
                     page.deleted.forEach { entries.remove(it); deleted.add(it) }
-                    val next = xml.children.firstOrNull { it.name == "sync-token" }?.text?.trim()
+                    val next = xml.children.firstOrNull { it.name == "sync-token" }?.text?.trim()?.takeIf(String::isNotEmpty)
                         ?: throw IOException("DAV sync response omitted its token")
                     val more = xml.children.any { it.name == "response" && it.contains("number-of-matches-within-limits") }
                     if (!more) return DavListing(entries.values.toList(), deleted, next, full)
@@ -86,11 +89,7 @@ class DavClient(url: String, private val username: String, private val password:
             <d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>""".trimIndent()
         http.newCall(request(path, true).header("Depth", "1").method("PROPFIND", body.toRequestBody(XML)).build()).execute().use {
             if (it.code != 207) throw DavException(it.code, "Cannot list folder")
-            val xml = parse(it.body!!.string())
-            if (xml.children.filter { n -> n.name == "response" }.any { n ->
-                n.children.firstOrNull { child -> child.name == "status" }?.text?.split(' ')?.getOrNull(1)?.let { status -> status != "200" && status != "404" } == true
-            }) throw IOException("Server returned an incomplete folder listing")
-            return listing(xml, path).copy(full = true)
+            return listing(parse(it.body!!.string()), path, report = false)
         }
     }
 
@@ -107,7 +106,7 @@ class DavClient(url: String, private val username: String, private val password:
 
     fun download(path: String, target: File): String? {
         http.newCall(request(path).get().build()).execute().use {
-            if (!it.isSuccessful) throw DavException(it.code, "Download failed")
+            if (it.code != 200) throw DavException(it.code, "Download failed")
             it.body!!.byteStream().use { input -> target.outputStream().use(input::copyTo) }
             return it.header("ETag")
         }
@@ -131,29 +130,46 @@ class DavClient(url: String, private val username: String, private val password:
     fun delete(path: String, etag: String) {
         require(!etag.startsWith("W/") && etag.startsWith('"')) { "Server must supply a strong ETag to delete a file" }
         http.newCall(request(path).header("If-Match", etag).delete().build()).execute().use {
-            if (!it.isSuccessful && it.code != 404) throw DavException(it.code, "Cannot delete file")
+            if (it.code !in listOf(200, 204, 404)) throw DavException(it.code, "Cannot delete file")
         }
     }
 
     fun move(path: String, destination: String, etag: String) {
         require(!etag.startsWith("W/") && etag.startsWith('"')) { "Server must supply a strong ETag to rename a file" }
-        http.newCall(request(path).header("If-Match", etag).header("Destination", url(destination).toString())
-            .header("Overwrite", "F").method("MOVE", null).build()).execute().use {
-                if (!it.isSuccessful) throw DavException(it.code, "Cannot rename file")
+        val target = url(destination)
+        // Reverse proxies may reject their own public origin. A path-only destination stays on this server.
+        for (address in listOf(target.toString(), target.encodedPath)) {
+            http.newCall(request(path).header("If-Match", etag).header("Destination", address)
+                .header("Overwrite", "F").method("MOVE", null).build()).execute().use {
+                if (it.code == 201 || it.code == 204) return
+                if (it.code != 502 || address == target.encodedPath) throw DavException(it.code, "Cannot rename file")
             }
+        }
     }
 
-    private fun listing(xml: Node, folder: String): DavListing {
+    private fun listing(xml: Node, folder: String, report: Boolean): DavListing {
+        if (xml.name != "multistatus") throw IOException("Invalid DAV folder response")
+        var foundFolder = false
         val entries = mutableListOf<DavEntry>()
         val deleted = mutableSetOf<String>()
         xml.children.filter { it.name == "response" }.forEach { response ->
-            val path = relative(response.children.firstOrNull { it.name == "href" }?.text.orEmpty()) ?: return@forEach
-            if (path == folder || path.substringBeforeLast('/', "") != folder) return@forEach
-            val status = response.children.firstOrNull { it.name == "status" }?.text.orEmpty()
-            if (status.split(' ').getOrNull(1) == "404") deleted.add(path)
-            else entry(response)?.let(entries::add)
+            val href = response.children.firstOrNull { it.name == "href" }?.text?.takeIf { it.isNotBlank() }
+                ?: throw IOException("DAV response omitted its path")
+            val path = relative(href) ?: return@forEach
+            val status = response.children.firstOrNull { it.name == "status" }?.text?.trim()?.split(Regex("\\s+"))?.getOrNull(1)
+            if (report && path == folder && status == "507" && response.contains("number-of-matches-within-limits"))
+                return@forEach
+            if (status != null && status != "200" && !(report && status == "404" && path != folder))
+                throw IOException("Incomplete DAV listing: HTTP $status")
+            if (path == folder) {
+                if (!report && entry(response)?.directory != true) throw IOException("DAV folder is no longer a collection")
+                foundFolder = true
+            } else if (path.substringBeforeLast('/', "") == folder) {
+                if (status == "404") deleted.add(path) else entry(response)?.let(entries::add)
+            }
         }
-        return DavListing(entries, deleted, null, false)
+        if (!report && !foundFolder) throw IOException("Incomplete DAV folder listing")
+        return DavListing(entries, deleted, null, !report)
     }
 
     private fun entry(response: Node): DavEntry? {
@@ -173,6 +189,7 @@ class DavClient(url: String, private val username: String, private val password:
     private fun relative(href: String): String? {
         val resolved = root.resolve(href.trim()) ?: return null
         if (resolved.scheme != root.scheme || resolved.host != root.host || resolved.port != root.port) return null
+        if (resolved.encodedPath == root.encodedPath.trimEnd('/')) return ""
         if (!resolved.encodedPath.startsWith(root.encodedPath)) return null
         val parts = resolved.pathSegments.drop(root.pathSegments.size - 1).filter(String::isNotEmpty)
         if (parts.any { '/' in it || it == "." || it == ".." }) return null

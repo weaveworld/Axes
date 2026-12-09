@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
 
 namespace Axes.Sync;
 
-public sealed record SyncedFile(string Path, string Hash, string? ETag);
+public sealed record SyncedFile(string Path, string Hash, string? ETag, string? FileId);
 public sealed record PendingChange(string Path, string Kind, string? Hash, string? Payload,
     int Attempts, string? Error);
 public sealed record SyncResult(int Uploaded, int Downloaded, int Deleted, int Conflicts, int Failed);
@@ -12,8 +12,21 @@ public sealed class SyncState : IDisposable
 {
     private readonly SqliteConnection connection;
 
+    public static void CheckStorage(string directory)
+    {
+        foreach (var name in new[] { "", "lock", "state.db", "state.db-wal", "state.db-shm", "state.db-journal",
+            "transfers", "recovery", "cloud" })
+        {
+            var path = Path.Combine(directory, name);
+            var attributes = new FileInfo(path).Attributes;
+            if (attributes != (FileAttributes)(-1) && (attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"Sync storage cannot be a symbolic link or junction: {path}");
+        }
+    }
+
     public SyncState(string filename, string identity, bool readOnly = false)
     {
+        CheckStorage(Path.GetDirectoryName(filename)!);
         connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = filename,
@@ -31,6 +44,8 @@ public sealed class SyncState : IDisposable
                 CREATE TABLE IF NOT EXISTS metadata (identity TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS files (
                     path TEXT PRIMARY KEY COLLATE PATH, hash TEXT NOT NULL, etag TEXT);
+                CREATE TABLE IF NOT EXISTS file_ids (path TEXT PRIMARY KEY COLLATE PATH, id TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS directories (path TEXT PRIMARY KEY COLLATE PATH);
                 CREATE TABLE IF NOT EXISTS pending (
                     path TEXT PRIMARY KEY COLLATE PATH, kind TEXT NOT NULL, hash TEXT, payload TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0, error TEXT);
@@ -151,15 +166,35 @@ public sealed class SyncState : IDisposable
         transaction.Commit();
     }
 
+    public HashSet<string> ReadDirectories()
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT path FROM directories;";
+        using var reader = command.ExecuteReader();
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read())
+            paths.Add(reader.GetString(0));
+        return paths;
+    }
+
+    public void SetDirectory(string path, bool present)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = present ? "INSERT OR IGNORE INTO directories VALUES ($path);" :
+            "DELETE FROM directories WHERE path = $path;";
+        command.Parameters.AddWithValue("$path", path);
+        command.ExecuteNonQuery();
+    }
+
     public Dictionary<string, SyncedFile> ReadFiles()
     {
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT path, hash, etag FROM files;";
+        command.CommandText = "SELECT path, hash, etag, id FROM files LEFT JOIN file_ids USING(path);";
         using var reader = command.ExecuteReader();
         var files = new Dictionary<string, SyncedFile>(StringComparer.OrdinalIgnoreCase);
         while (reader.Read())
             files.Add(reader.GetString(0), new SyncedFile(reader.GetString(0), reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2)));
+                reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
         return files;
     }
 
@@ -173,8 +208,21 @@ public sealed class SyncState : IDisposable
             pending.Add(reader.GetString(0), new PendingChange(reader.GetString(0), reader.GetString(1),
                 reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
                 reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5)));
+        var transfers = Path.Combine(Path.GetDirectoryName(connection.DataSource)!, "transfers");
+        foreach (var change in pending.Values)
+            if (change.Payload is { } path)
+            {
+                var attributes = new FileInfo(path).Attributes;
+                if (!transfers.Equals(Path.GetDirectoryName(path), StringComparison.OrdinalIgnoreCase) ||
+                    Path.GetExtension(path) != ".upload" ||
+                    !Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "D", out _) ||
+                    attributes != (FileAttributes)(-1) && (attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"Invalid transfer snapshot for {change.Path}.");
+            }
         return pending;
     }
+
+    public event Action<string, bool>? PendingChanged;
 
     public void Queue(string path, string kind, string? hash = null, string? payload = null)
     {
@@ -182,7 +230,9 @@ public sealed class SyncState : IDisposable
         command.CommandText = """
             INSERT INTO pending (path, kind, hash, payload) VALUES ($path, $kind, $hash, $payload)
             ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, hash = excluded.hash, payload = excluded.payload,
-                attempts = CASE WHEN pending.kind = excluded.kind AND pending.hash IS excluded.hash
+                attempts = CASE WHEN (pending.kind = excluded.kind OR
+                    pending.kind IN ('Upload', 'Uploading') AND excluded.kind IN ('Upload', 'Uploading'))
+                    AND pending.hash IS excluded.hash
                     THEN pending.attempts ELSE 0 END,
                 error = CASE WHEN pending.kind = excluded.kind AND pending.hash IS excluded.hash
                     THEN pending.error ELSE NULL END;
@@ -192,18 +242,23 @@ public sealed class SyncState : IDisposable
         command.Parameters.AddWithValue("$hash", (object?)hash ?? DBNull.Value);
         command.Parameters.AddWithValue("$payload", (object?)payload ?? DBNull.Value);
         command.ExecuteNonQuery();
+        PendingChanged?.Invoke(path, true);
     }
 
     public void RecordFailure(string path, string error)
     {
         using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE pending SET attempts = attempts + 1, error = $error WHERE path = $path;";
+        command.CommandText = """
+            INSERT INTO pending (path, kind, attempts, error) VALUES ($path, 'ReadLocal', 1, $error)
+            ON CONFLICT(path) DO UPDATE SET attempts = pending.attempts + 1, error = excluded.error;
+            """;
         command.Parameters.AddWithValue("$path", path);
         command.Parameters.AddWithValue("$error", error);
         command.ExecuteNonQuery();
+        PendingChanged?.Invoke(path, true);
     }
 
-    public void Complete(string path, string? hash, string? etag)
+    public void Complete(string path, string? hash, string? etag, string? fileId = null)
     {
         using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
@@ -219,9 +274,15 @@ public sealed class SyncState : IDisposable
             command.Parameters.AddWithValue("$etag", (object?)etag ?? DBNull.Value);
         }
         command.ExecuteNonQuery();
+        command.CommandText = fileId is null ? "DELETE FROM file_ids WHERE path = $path;" :
+            "INSERT OR REPLACE INTO file_ids VALUES ($path, $id);";
+        if (fileId is not null)
+            command.Parameters.AddWithValue("$id", fileId);
+        command.ExecuteNonQuery();
         command.CommandText = "DELETE FROM pending WHERE path = $path;";
         command.ExecuteNonQuery();
         transaction.Commit();
+        PendingChanged?.Invoke(path, false);
     }
 
     public void Dispose()

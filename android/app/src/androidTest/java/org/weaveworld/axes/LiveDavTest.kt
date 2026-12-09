@@ -59,7 +59,10 @@ class LiveDavTest {
             assertTrue(repository.sync())
             val downloaded = File(folder, "downloaded")
             client.download("Résumé & notes.txt", downloaded)
-            assertEquals("recovered edit", downloaded.readText())
+            assertEquals("server edit", downloaded.readText())
+            val retained = db.dao().documents(id).single { !it.remote }
+            assertEquals("recovered edit", repository.cachedFile(retained.id).readText())
+            assertTrue(db.dao().operations(id).isEmpty())
             repository.rename(fileId, "renamed.txt"); assertTrue(repository.sync())
             repository.delete(fileId); assertTrue(repository.sync()); assertNull(client.stat("renamed.txt"))
 

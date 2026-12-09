@@ -1,3 +1,6 @@
+using Microsoft.Win32.SafeHandles;
+using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
@@ -11,9 +14,25 @@ public sealed class SyncEngine : IDisposable
     private readonly ICloudFiles? cloud;
     private readonly FileStream folderLock;
     private readonly SemaphoreSlim gate = new(1, 1);
+    private int pollOffset;
     public string LocalFolder { get; }
     public string StateDirectory { get; }
     public SyncState State { get; }
+    public event Action<string>? RetryRequested;
+
+    private void DeferFile(string path, Exception error)
+    {
+        var busy = error is IOException && (error.HResult & 0xFFFF) is 32 or 33 ||
+            error is System.ComponentModel.Win32Exception { NativeErrorCode: 32 or 33 };
+        var message = busy ? "File in use." : error.Message;
+        State.RecordFailure(path, message);
+        log?.Invoke($"Deferred: {path}: {message}");
+        if (busy || error is HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or
+                HttpStatusCode.TooManyRequests or HttpStatusCode.Locked or >= (HttpStatusCode)500 }
+            or HttpIOException or OperationCanceledException or System.ComponentModel.Win32Exception or
+                System.Runtime.InteropServices.COMException or FileNotFoundException or DirectoryNotFoundException)
+            RetryRequested?.Invoke(path);
+    }
 
     public SyncEngine(string localFolder, WebDavClient remote, IEnumerable<string>? excludedPaths = null,
         Action<string>? log = null, ICloudFiles? cloud = null)
@@ -30,9 +49,8 @@ public sealed class SyncEngine : IDisposable
             cloud?.Inspect(LocalFolder).IsPlaceholder != true)
             throw new IOException("The local sync root cannot be a symbolic link or junction.");
         StateDirectory = Path.Combine(LocalFolder, ".axes-sync");
+        SyncState.CheckStorage(StateDirectory);
         Directory.CreateDirectory(StateDirectory);
-        if ((File.GetAttributes(StateDirectory) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("The sync state directory cannot be a symbolic link or junction.");
         folderLock = new FileStream(Path.Combine(StateDirectory, "lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
         try
@@ -41,9 +59,10 @@ public sealed class SyncEngine : IDisposable
                 remote.Root.AbsoluteUri + "\n" + remote.Account);
             Directory.CreateDirectory(Path.Combine(StateDirectory, "transfers"));
             Directory.CreateDirectory(Path.Combine(StateDirectory, "recovery"));
-            var retained = State.ReadPending().Values.Select(p => p.Payload).ToHashSet(StringComparer.Ordinal);
+            var retained = State.ReadPending().Values.Select(p => p.Payload).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var filename in Directory.EnumerateFiles(Path.Combine(StateDirectory, "transfers")))
-                if (!retained.Contains(filename))
+                if (!retained.Contains(filename) && Path.GetExtension(filename) is ".upload" or ".download" &&
+                    Guid.TryParseExact(Path.GetFileNameWithoutExtension(filename), "D", out _))
                     File.Delete(filename);
         }
         catch
@@ -72,13 +91,88 @@ public sealed class SyncEngine : IDisposable
         return fullPath;
     }
 
-    public async Task<SyncResult> SyncOnceAsync(CancellationToken cancellationToken = default)
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
+        FileMode mode, uint flags, IntPtr template);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileIdInfo
+    {
+        public ulong Volume;
+        public Guid Id;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass,
+        out FileIdInfo info, int size);
+
+    private string? LocalFileId(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        // A metadata-only handle can identify an exclusively locked NTFS file without hydrating a placeholder.
+        using var handle = CreateFileW(GetLocalPath(path), 0, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, 0x00200000 /* FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
+        return !handle.IsInvalid && GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out var info,
+            Marshal.SizeOf<FileIdInfo>()) ? $"{info.Volume:X}:{info.Id:N}" : null;
+    }
+
+    private async Task<(string Hash, string Payload)> StageUploadAsync(string path, CancellationToken cancellationToken)
+    {
+        var payload = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".upload");
+        try
+        {
+            await using (var source = new FileStream(GetLocalPath(path), FileMode.Open, FileAccess.Read, FileShare.Read))
+            await using (var destination = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await source.CopyToAsync(destination, cancellationToken);
+                destination.Flush(true);
+            }
+            await using var staged = File.OpenRead(payload);
+            var hash = Convert.ToHexString(await SHA256.HashDataAsync(staged, cancellationToken));
+            State.Queue(path, "Upload", hash, payload);
+            return (hash, payload);
+        }
+        catch
+        {
+            File.Delete(payload);
+            throw;
+        }
+    }
+
+    public async Task<SyncResult> SyncOnceAsync(CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? changes = null, CancellationToken interruptListing = default, bool backgroundPoll = false,
+        IReadOnlyDictionary<string, string>? renames = null)
     {
         await gate.WaitAsync(cancellationToken);
         try
         {
+            SyncState.CheckStorage(StateDirectory);
+            // A watcher pass visits changed subtrees and the chain of folders leading to each one.
+            var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (changes is not null)
+                foreach (var path in changes)
+                    for (var i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/', i + 1))
+                    {
+                        if (changes.Contains(path[..i]))
+                            break;
+                        ancestors.Add(path[..i]);
+                    }
+
+            bool Included(string path)
+            {
+                if (changes is null || ancestors.Contains(path) || changes.Contains(path))
+                    return true;
+                for (var i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/', i + 1))
+                    if (changes.Contains(path[..i]))
+                        return true;
+                return false;
+            }
+
             var files = State.ReadFiles();
+            var directories = State.ReadDirectories();
             var pending = State.ReadPending();
+            var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var local = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var localDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var folders = new Stack<string>();
@@ -88,7 +182,7 @@ public sealed class SyncEngine : IDisposable
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var path = Path.GetRelativePath(LocalFolder, filename).Replace('\\', '/');
-                    if (excluded.IsMatch(path))
+                    if (excluded.IsMatch(path) || !Included(path))
                         continue;
                     var attributes = File.GetAttributes(filename);
                     var cloudInfo = cloud?.Inspect(filename) ?? default;
@@ -99,8 +193,9 @@ public sealed class SyncEngine : IDisposable
                         if (!localDirectories.Add(path))
                             throw new IOException($"Local directory names collide on Windows: {path}");
                         folders.Push(filename);
+                        continue;
                     }
-                    else
+                    try
                     {
                         if (cloudInfo.IsPinned && cloudInfo.IsPartial)
                             cloud!.KeepLocal(filename);
@@ -113,48 +208,61 @@ public sealed class SyncEngine : IDisposable
                             FileAccess.Read, FileShare.Read);
                         local.Add(path, Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)));
                     }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                        System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException)
+                    {
+                        // An unreadable file is neither absent nor safe to overwrite.
+                        blocked.Add(path);
+                        DeferFile(path, error);
+                    }
                 }
+
+            // Windows also reports our own downloads, placeholder creation and deletions.
+            // Compare against the committed baseline before scheduling any DAV requests for those events.
+            var idle = blocked.Count == 0 && !pending.Keys.Any(Included) &&
+                localDirectories.SetEquals(directories.Where(p => Included(p) && !excluded.IsMatch(p))) &&
+                local.All(p => files.GetValueOrDefault(p.Key)?.Hash == p.Value) &&
+                !files.Keys.Any(p => Included(p) && !excluded.IsMatch(p) && !local.ContainsKey(p));
+            if (idle && changes is not null)
+                return new SyncResult(0, 0, 0, 0, 0);
 
             // Capture local intent before contacting the server. Upload payloads are immutable, durable snapshots.
             foreach (var path in local.Keys.Union(files.Keys, StringComparer.OrdinalIgnoreCase)
                 .Union(pending.Keys, StringComparer.OrdinalIgnoreCase).ToArray())
             {
-                if (excluded.IsMatch(path))
+                if (excluded.IsMatch(path) || !Included(path) || blocked.Contains(path))
                     continue;
                 var previous = files.GetValueOrDefault(path);
                 var change = pending.GetValueOrDefault(path);
                 if (!local.TryGetValue(path, out var hash))
                 {
-                    if (previous is not null)
-                        State.Queue(path, "DeleteRemote");
-                    else if (change?.Kind == "Upload")
-                    {
-                        State.Complete(path, null, null);
-                        if (change.Payload is not null)
-                            File.Delete(change.Payload);
-                    }
+                    // A lost PUT response can leave the staged version on the server without a baseline.
+                    if (change?.Kind is "Uploading" or "DeleteRemote")
+                        State.Queue(path, "DeleteRemote", change.Hash, change.Payload);
+                    else if (previous is not null)
+                        State.Queue(path, "DeleteRemote", payload: change?.Payload);
                 }
-                else if (hash != previous?.Hash && (change?.Kind != "Upload" || change.Hash != hash ||
+                else if (change is { Kind: "Uploading" or "DeleteRemote", Hash: not null } && change.Hash != hash)
+                    continue; // Verify the previous PUT before replacing its snapshot, including a local undo.
+                else if (hash != previous?.Hash && (change?.Kind is not ("Upload" or "Uploading") || change.Hash != hash ||
                     change.Payload is null || !File.Exists(change.Payload)))
                 {
-                    var payload = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".upload");
-                    await using (var source = new FileStream(GetLocalPath(path), FileMode.Open,
-                        FileAccess.Read, FileShare.Read))
-                    await using (var destination = new FileStream(payload, FileMode.CreateNew,
-                        FileAccess.Write, FileShare.None))
+                    try
                     {
-                        await source.CopyToAsync(destination, cancellationToken);
-                        destination.Flush(true);
+                        local[path] = (await StageUploadAsync(path, cancellationToken)).Hash;
                     }
-                    await using var staged = File.OpenRead(payload);
-                    local[path] = Convert.ToHexString(await SHA256.HashDataAsync(staged, cancellationToken));
-                    State.Queue(path, "Upload", local[path], payload);
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        blocked.Add(path);
+                        DeferFile(path, error);
+                        continue;
+                    }
                     if (change?.Payload is not null)
                         File.Delete(change.Payload);
                 }
-                else if (hash == previous?.Hash && change?.Kind is "Upload" or "DeleteRemote")
+                else if (hash == previous?.Hash && change?.Kind is "Upload" or "Uploading" or "DeleteRemote")
                 {
-                    State.Complete(path, previous.Hash, previous.ETag);
+                    State.Complete(path, previous.Hash, previous.ETag, LocalFileId(path));
                     if (change.Payload is not null)
                         File.Delete(change.Payload);
                 }
@@ -165,32 +273,129 @@ public sealed class SyncEngine : IDisposable
             try
             {
                 var previousListing = State.ReadRemoteListing(excluded.ToString());
-                var listing = await remote.ListAsync(excluded, cancellationToken, previousListing);
-                State.SaveRemoteListing(listing, excluded.ToString(), previousListing);
+                using var discovery = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, interruptListing);
+                List<string>? probe = null;
+                if (backgroundPoll && changes is null && idle && localDirectories.Count > 64 &&
+                    previousListing is not null && previousListing.Entries.Count == local.Count + localDirectories.Count &&
+                    previousListing.Entries.Values.All(e => e.IsDirectory ? localDirectories.Contains(e.Path) :
+                        e.ETag is not null && !e.ETag.StartsWith("W/", StringComparison.Ordinal) &&
+                        local.ContainsKey(e.Path) && files[e.Path].ETag == e.ETag))
+                {
+                    // Check the root every time and every other collection within four idle polls.
+                    var count = Math.Max(64, (localDirectories.Count + 3) / 4);
+                    probe = ["", .. previousListing.Entries.Values.Where(e => e.IsDirectory)
+                        .Select(e => e.Path).Order(StringComparer.Ordinal).Skip(pollOffset).Take(count)];
+                }
+                RemoteListing listing;
+                try
+                {
+                    listing = await remote.ListAsync(excluded, discovery.Token, previousListing,
+                        changes is null ? null : Included, probe);
+                }
+                catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // A child may have disappeared after listing its parent. Recheck from the root once.
+                    listing = await remote.ListAsync(excluded, discovery.Token, previousListing,
+                        changes is null ? null : Included);
+                }
+                SyncState.CheckStorage(StateDirectory);
+                // Never advance a collection token with only a subset of its children.
+                if (changes is null)
+                    State.SaveRemoteListing(listing, excluded.ToString(), previousListing);
+                if (probe is not null && ReferenceEquals(listing.Entries, previousListing!.Entries))
+                {
+                    pollOffset += probe.Count - 1;
+                    if (pollOffset >= localDirectories.Count)
+                        pollOffset = 0;
+                    return new SyncResult(0, 0, 0, 0, 0);
+                }
+                pollOffset = 0;
                 remoteEntries = listing.Entries;
             }
-            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+                !interruptListing.IsCancellationRequested)
             {
-                foreach (var path in pending.Keys.Where(p => !excluded.IsMatch(p)))
+                foreach (var path in pending.Keys.Where(p => !excluded.IsMatch(p) && Included(p)))
                     State.RecordFailure(path, error.Message);
                 throw;
             }
-            foreach (var entry in remoteEntries.Values)
+
+            string RemotePath(string path)
             {
-                if ((entry.IsDirectory && local.ContainsKey(entry.Path)) ||
-                    (!entry.IsDirectory && localDirectories.Contains(entry.Path)))
-                    throw new IOException($"File/directory type conflict requires manual resolution: {entry.Path}");
-                if (entry.IsDirectory)
-                    cloud?.PublishDirectory(entry.Path);
+                if (remoteEntries.TryGetValue(path, out var existing))
+                    return existing.Path;
+                var slash = path.LastIndexOf('/');
+                return slash >= 0 && remoteEntries.TryGetValue(path[..slash], out var parent)
+                    ? parent.Path + path[slash..] : path;
+            }
+
+            // A new child or a file edit wins over a concurrent deletion of its parent.
+            var allDirectories = localDirectories.Union(remoteEntries.Values.Where(e => e.IsDirectory)
+                .Select(e => e.Path), StringComparer.OrdinalIgnoreCase)
+                .Union(directories.Where(p => Included(p) && !excluded.IsMatch(p)), StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p.Length).ToArray();
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in allDirectories)
+            {
+                if (files.ContainsKey(path) || local.ContainsKey(path) ||
+                    remoteEntries.TryGetValue(path, out var item) && !item.IsDirectory)
+                    throw new IOException($"File/directory type conflict requires manual resolution: {path}");
+                if (!directories.Contains(path) || localDirectories.Contains(path) && remoteEntries.ContainsKey(path))
+                    keep.Add(path);
+            }
+            var edits = local.Where(p => files.GetValueOrDefault(p.Key)?.Hash != p.Value).Select(p => p.Key)
+                .Concat(remoteEntries.Values.Where(e => !e.IsDirectory &&
+                    pending.GetValueOrDefault(e.Path) is not { Kind: "DeleteRemote", Hash: not null } &&
+                    (!files.TryGetValue(e.Path, out var old) || old.ETag != e.ETag)).Select(e => e.Path));
+            foreach (var path in edits.Concat(allDirectories.Reverse().Where(keep.Contains)))
+            {
+                var slash = path.LastIndexOf('/');
+                if (slash >= 0)
+                    keep.Add(path[..slash]);
+            }
+
+            foreach (var path in allDirectories.Where(keep.Contains))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var filename = GetLocalPath(path);
+                if (localDirectories.Contains(path) && !Directory.Exists(filename))
+                    throw new IOException($"Local folder changed during synchronization: {path}");
+                if (!remoteEntries.ContainsKey(path))
+                {
+                    var created = RemotePath(path);
+                    await remote.CreateDirectoryAsync(created, cancellationToken);
+                    remoteEntries.Add(created, new RemoteEntry(created, true, null));
+                    log?.Invoke($"Created remotely: {path}");
+                }
+                if (cloud is not null)
+                    cloud.PublishDirectory(RemotePath(path));
+                else if (!localDirectories.Contains(path))
+                    Directory.CreateDirectory(filename);
+                if (!localDirectories.Contains(path))
+                    log?.Invoke($"Created locally: {path}");
+                if (!directories.Contains(path))
+                    State.SetDirectory(path, true);
             }
 
             var uploaded = 0;
             var downloaded = 0;
             var deleted = 0;
             var conflicts = 0;
-            var failed = 0;
+            var failed = blocked.Count;
+            var deferDeletes = pending.Values.Any(p => !Included(p.Path) && p.Error is not null && p.Kind != "ReadLocal" &&
+                !excluded.IsMatch(p.Path));
+            // NTFS file IDs survive renames, edits and restarts. Never infer a rename from equal lengths.
+            var unreadableIds = pending.Values.Where(p => p.Kind == "ReadLocal" && !files.ContainsKey(p.Path) &&
+                !excluded.IsMatch(p.Path) && File.Exists(GetLocalPath(p.Path))).Select(p => LocalFileId(p.Path)).ToHashSet();
+            var protectedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (renames is not null)
+                foreach (var (source, target) in renames)
+                    if (blocked.Any(p => p.Equals(target, StringComparison.OrdinalIgnoreCase) ||
+                        p.StartsWith(target + "/", StringComparison.OrdinalIgnoreCase)))
+                        protectedSources.Add(source);
             // Process present files before deletions: a rename is copied successfully before its old name is removed.
-            var paths = files.Keys.Union(local.Keys, StringComparer.OrdinalIgnoreCase)
+            var paths = files.Keys.Where(Included).Union(local.Keys, StringComparer.OrdinalIgnoreCase)
+                .Union(pending.Keys.Where(Included), StringComparer.OrdinalIgnoreCase)
                 .Union(remoteEntries.Values.Where(e => !e.IsDirectory).Select(e => e.Path),
                     StringComparer.OrdinalIgnoreCase)
                 .OrderBy(p => files.ContainsKey(p) && (!local.ContainsKey(p) || !remoteEntries.ContainsKey(p)))
@@ -198,33 +403,65 @@ public sealed class SyncEngine : IDisposable
             foreach (var path in paths)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (excluded.IsMatch(path))
+                if (excluded.IsMatch(path) || blocked.Contains(path))
                     continue;
                 var previous = files.GetValueOrDefault(path);
                 var localHash = local.GetValueOrDefault(path);
                 var entry = remoteEntries.GetValueOrDefault(path);
-                var remotePath = entry?.Path ?? path;
+                var remotePath = RemotePath(path);
                 if (entry?.IsDirectory == true)
                     throw new IOException($"A tracked remote file became a directory: {path}");
                 var change = pending.GetValueOrDefault(path);
-                var localChanged = localHash != previous?.Hash;
-                var cloudInfo = cloud?.Inspect(GetLocalPath(path)) ?? default;
+                var verifyDeletion = localHash is null && change is { Kind: "DeleteRemote", Hash: not null };
+                var localChanged = localHash != previous?.Hash || verifyDeletion;
                 var remoteChanged = previous is null ? entry is not null : entry is null || entry.ETag != previous.ETag;
                 var temporary = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".download");
                 DownloadedFile? content = null;
                 try
                 {
+                    var cloudInfo = cloud?.Inspect(GetLocalPath(path)) ?? default;
+                    if (localHash is not null && change is { Kind: "Uploading" or "DeleteRemote", Hash: not null } &&
+                        localHash != change.Hash)
+                    {
+                        if (entry is not null)
+                        {
+                            content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken);
+                            if (content.Hash == change.Hash)
+                            {
+                                // The server accepted our earlier PUT. The current local revision supersedes it.
+                                State.Complete(path, content.Hash, content.ETag, LocalFileId(path));
+                                localChanged = true;
+                                remoteChanged = false;
+                            }
+                            else
+                                remoteChanged = content.Hash != previous?.Hash;
+                        }
+                        if (localChanged && (!remoteChanged || entry is null))
+                        {
+                            var staged = await StageUploadAsync(path, cancellationToken);
+                            if (change.Payload is not null)
+                                File.Delete(change.Payload);
+                            change = change with { Hash = localHash = staged.Hash, Payload = staged.Payload };
+                        }
+                    }
                     if (entry is not null && remoteChanged && !localChanged && cloud is not null)
                     {
                         State.Queue(path, "Download", localHash, change?.Payload);
-                        if (cloud.Publish(path, entry))
+                        if (cloud.Publish(remotePath, entry))
                         {
-                            State.Complete(path, "cloud:" + entry.ETag, entry.ETag);
+                            State.Complete(path, "cloud:" + entry.ETag, entry.ETag, LocalFileId(path));
+                            if (change?.Payload is not null)
+                                File.Delete(change.Payload);
                             log?.Invoke($"Available on demand: {path}");
                             continue;
                         }
                     }
-                    if (entry is not null && (entry.ETag is null ||
+                    if (entry is not null && verifyDeletion)
+                    {
+                        content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, cancellationToken);
+                        remoteChanged = content.Hash != change!.Hash && content.Hash != previous?.Hash;
+                    }
+                    else if (content is null && entry is not null && (entry.ETag is null ||
                         entry.ETag.StartsWith("W/", StringComparison.Ordinal)))
                     {
                         State.Queue(path, localChanged ? "Reconcile" : "Download", localHash, change?.Payload);
@@ -234,9 +471,10 @@ public sealed class SyncEngine : IDisposable
                     if (!localChanged && !remoteChanged)
                     {
                         if (entry is not null)
-                            cloud?.MarkInSync(path, entry.ETag, previous!.Hash, cloudInfo.IsPinned);
-                        if (change is not null || content is not null)
-                            State.Complete(path, previous?.Hash, content?.ETag ?? previous?.ETag);
+                            cloud?.MarkInSync(remotePath, entry.ETag, previous!.Hash, cloudInfo.IsPinned);
+                        if (change is not null || content is not null || previous is { FileId: null } && OperatingSystem.IsWindows())
+                            State.Complete(path, previous?.Hash, content?.ETag ?? previous?.ETag,
+                                previous is null ? null : LocalFileId(path));
                         if (change?.Payload is not null)
                             File.Delete(change.Payload);
                         continue;
@@ -263,8 +501,12 @@ public sealed class SyncEngine : IDisposable
                         {
                             var filename = GetLocalPath(path);
                             Directory.CreateDirectory(Path.GetDirectoryName(filename)!);
+                            if (verifyDeletion)
+                                for (var i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/', i + 1))
+                                    keep.Add(path[..i]);
                             if (File.Exists(filename))
                             {
+                                SyncState.CheckStorage(StateDirectory);
                                 var backup = Path.Combine(StateDirectory, "recovery", Guid.NewGuid().ToString(), path);
                                 Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
                                 // Atomic replacement retains the actual old bytes, even if an editor saved during GET.
@@ -286,30 +528,44 @@ public sealed class SyncEngine : IDisposable
                             downloaded++;
                             log?.Invoke($"Downloaded: {path}");
                         }
-                        State.Complete(path, content.Hash, content.ETag);
-                        cloud?.MarkInSync(path, content.ETag, content.Hash, cloudInfo.IsPinned);
+                        State.Complete(path, content.Hash, content.ETag, LocalFileId(path));
+                        cloud?.MarkInSync(remotePath, content.ETag, content.Hash, cloudInfo.IsPinned);
                     }
                     else if (localHash is not null && localChanged)
                     {
-                        State.Queue(path, "Upload", localHash, change!.Payload);
-                        await remote.UploadAsync(remotePath, change.Payload!, entry?.ETag,
-                            entry is not null, cancellationToken);
+                        State.Queue(path, "Uploading", localHash, change!.Payload);
+                        try
+                        {
+                            await remote.UploadAsync(remotePath, change.Payload!, entry?.ETag,
+                                entry is not null, cancellationToken);
+                        }
+                        catch (HttpRequestException error) when (error.StatusCode is not null)
+                        {
+                            // An explicit rejection is not an ambiguous transport failure.
+                            State.Queue(path, "Upload", localHash, change.Payload);
+                            throw;
+                        }
                         if (content is not null)
                             File.Delete(temporary);
-                        content = await remote.DownloadAsync(remotePath, temporary, null, cancellationToken);
+                        content = await remote.DownloadAsync(remotePath, temporary, null, cancellationToken,
+                            "Verifying upload");
                         if (content.Hash != localHash)
                             throw new IOException("The remote file changed before the upload could be confirmed.");
                         // The confirmed remote version survives a deferred local metadata update.
-                        State.Complete(path, localHash, content.ETag);
-                        cloud?.MarkInSync(path, content.ETag, localHash, cloudInfo.IsPinned);
+                        State.Complete(path, localHash, content.ETag, LocalFileId(path));
+                        cloud?.MarkInSync(remotePath, content.ETag, localHash, cloudInfo.IsPinned);
                         uploaded++;
                         log?.Invoke($"Uploaded: {path}");
                     }
                     else if (localHash is null)
                     {
-                        State.Queue(path, "DeleteRemote");
-                        if (failed != 0)
+                        if (deferDeletes || protectedSources.Any(p => path.Equals(p, StringComparison.OrdinalIgnoreCase) ||
+                            path.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase)) || unreadableIds.Count != 0 &&
+                            (previous?.FileId is null || unreadableIds.Contains(null) || unreadableIds.Contains(previous.FileId)))
+                        {
+                            blocked.Add(path);
                             continue;
+                        }
                         if (File.Exists(GetLocalPath(path)))
                             throw new IOException("Local file was recreated; deletion is deferred.");
                         await remote.DeleteAsync(remotePath, entry!.ETag, cancellationToken);
@@ -320,7 +576,7 @@ public sealed class SyncEngine : IDisposable
                     else
                     {
                         State.Queue(path, "DeleteLocal", localHash);
-                        if (failed != 0)
+                        if (deferDeletes)
                             continue;
                         var filename = GetLocalPath(path);
                         var backup = Path.Combine(StateDirectory, "recovery", Guid.NewGuid().ToString(), path);
@@ -356,15 +612,40 @@ public sealed class SyncEngine : IDisposable
                     System.Runtime.InteropServices.COMException ||
                     error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
                 {
-                    State.RecordFailure(path, error.Message);
+                    DeferFile(path, error);
+                    blocked.Add(path);
+                    if (localHash is not null && localChanged || entry is not null && remoteChanged)
+                        deferDeletes = true;
                     failed++;
-                    log?.Invoke($"Failed: {path}: {error.Message}");
                 }
                 finally
                 {
                     File.Delete(temporary);
                 }
             }
+            // Remove children first. A failed transfer must never erase the old side of a rename.
+            if (!deferDeletes)
+                foreach (var path in allDirectories.Reverse())
+                {
+                    if (keep.Contains(path) || ancestors.Contains(path) || protectedSources.Contains(path) ||
+                        blocked.Any(p => p.StartsWith(path + "/", StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var filename = GetLocalPath(path);
+                    if (remoteEntries.TryGetValue(path, out var directory))
+                    {
+                        if (Directory.Exists(filename) || File.Exists(filename))
+                            throw new IOException($"Local folder was recreated: {path}");
+                        await remote.DeleteEmptyDirectoryAsync(directory.Path, cancellationToken);
+                        log?.Invoke($"Deleted remotely: {path}/");
+                    }
+                    else if (localDirectories.Contains(path))
+                    {
+                        Directory.Delete(filename, recursive: false);
+                        log?.Invoke($"Deleted locally: {path}/");
+                    }
+                    State.SetDirectory(path, false);
+                }
             return new SyncResult(uploaded, downloaded, deleted, conflicts, failed);
         }
         finally

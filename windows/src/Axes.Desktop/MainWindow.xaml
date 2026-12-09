@@ -42,7 +42,16 @@
         <Border Background="White" BorderBrush="#DCE5EC" BorderThickness="1" Padding="16,12"
                 CornerRadius="6" Margin="0,0,0,12">
           <StackPanel>
-            <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"/>
+            <DockPanel>
+              <TextBlock x:Name="TransferSize" DockPanel.Dock="Right" FontWeight="SemiBold"
+                         VerticalAlignment="Center" Foreground="#165C8B"/>
+              <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"/>
+            </DockPanel>
+            <TextBlock x:Name="TransferPath" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"
+                       Visibility="Collapsed" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            <ProgressBar x:Name="TransferBar" Height="5" Margin="0,8,0,2" Foreground="#1676AC"
+                         Background="#E5EEF4" BorderThickness="0" Visibility="Collapsed"
+                         AutomationProperties.Name="Transfer progress"/>
             <TextBlock x:Name="Details" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,6,0,12"/>
             <WrapPanel>
               <Button x:Name="SyncButton" Content="Sync now" Click="SyncNow"/>

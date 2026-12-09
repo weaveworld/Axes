@@ -15,6 +15,14 @@ var credentialId = Guid.NewGuid();
 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
 try
 {
+    var account = new ConnectionProfile { Url = "https://example.org/dav/", Username = "user" };
+    if (!account.CanReusePassword(new Uri("https://EXAMPLE.org:443/other"), "user") ||
+        account.CanReusePassword(new Uri("https://example.net/dav/"), "user") ||
+        account.CanReusePassword(new Uri("http://example.org/dav/"), "user") ||
+        account.CanReusePassword(new Uri("https://example.org:8443/dav/"), "user") ||
+        account.CanReusePassword(new Uri(account.Url), "other"))
+        throw new Exception("Saved password reuse crossed an account or server boundary.");
+    Console.WriteLine("PASS: saved password scoped to origin and username");
     WindowsCredentials.Save(credentialId, "test-user", secret);
     if (WindowsCredentials.Read(credentialId) != secret)
         throw new Exception("Windows Credential Manager round trip failed.");
@@ -38,7 +46,7 @@ finally { WindowsCredentials.Delete(credentialId); }
 
 using var transport = new CountingHandler(new HttpClientHandler { AllowAutoRedirect = false });
 using var http = new HttpClient(transport);
-var folderName = "cloud-check-" + profileId.ToString("N")[..8];
+var folderName = "axes-test-" + profileId.ToString("N")[..8];
 var endpoint = new Uri(new Uri(args[0].TrimEnd('/') + '/'), folderName + '/');
 using (var request = new HttpRequestMessage(new HttpMethod("MKCOL"), endpoint))
 using (var response = await http.SendAsync(request))
@@ -273,6 +281,74 @@ try
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         while (session.Status.Phase != "Up to date")
             await Task.Delay(50, deadline.Token);
+        // The 60-second polling interval exceeds this deadline, so only notifications can pass these checks.
+        async Task WaitForChangeAsync(Action change)
+        {
+            var last = session.Status.LastSync;
+            change();
+            while (session.Status.LastSync == last)
+            {
+                if (session.Status.Error is not null)
+                    throw new Exception(session.Status.Error);
+                await Task.Delay(50, deadline.Token);
+            }
+        }
+
+        var watched = Path.Combine(root, "watched");
+        var movedFolder = Path.Combine(root, "moved");
+        var all = new System.Text.RegularExpressions.Regex("^$");
+        await WaitForChangeAsync(() => Directory.CreateDirectory(watched));
+        if (!(await remote.ListAsync(all, deadline.Token)).Entries["watched"].IsDirectory)
+            throw new Exception("The watcher did not publish an empty folder.");
+        await WaitForChangeAsync(() => File.WriteAllText(Path.Combine(watched, "sample.txt"), "watch"));
+        if (await http.GetStringAsync(new Uri(endpoint, "watched/sample.txt")) != "watch")
+            throw new Exception("The watcher did not upload a new file.");
+        await WaitForChangeAsync(() => Directory.Move(watched, movedFolder));
+        if (await http.GetStringAsync(new Uri(endpoint, "moved/sample.txt")) != "watch" ||
+            (await remote.ListAsync(all, deadline.Token)).Entries.ContainsKey("watched"))
+            throw new Exception("A watched folder rename did not propagate.");
+        await WaitForChangeAsync(() => Directory.Delete(movedFolder, true));
+        if ((await remote.ListAsync(all, deadline.Token)).Entries.ContainsKey("moved"))
+            throw new Exception("The watcher did not delete the folder.");
+        checks.Add("desktop notifications synchronize empty folders, files, renames and deletions before polling");
+        Console.WriteLine("PASS: " + checks[^1]);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var busy = Path.Combine(root, "locked.txt");
+        File.WriteAllText(busy, "retry after unlocking");
+        using (File.Open(busy, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            File.WriteAllText(Path.Combine(root, "independent.txt"), "not blocked");
+            while (session.Status.Error is null)
+                await Task.Delay(50, deadline.Token);
+            if (session.Status.Pending != 1 || await http.GetStringAsync(new Uri(endpoint, "independent.txt")) !=
+                "not blocked")
+                throw new Exception("A locked file blocked an unrelated upload or was not queued.");
+        }
+        while (session.Status.Pending != 0 || session.Status.Error is not null)
+            await Task.Delay(50, deadline.Token);
+        if (await http.GetStringAsync(new Uri(endpoint, "locked.txt")) != "retry after unlocking")
+            throw new Exception("The locked file was not retried before the next poll.");
+        checks.Add("a locked local file is retried independently and does not block another upload");
+        Console.WriteLine("PASS: " + checks[^1]);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var destination = Path.Combine(root, "renamed-locked.txt");
+        File.Move(busy, destination);
+        File.AppendAllText(destination, " and edited");
+        using (File.Open(destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            while (session.Status.Error is null)
+                await Task.Delay(50, deadline.Token);
+            if (await http.GetStringAsync(new Uri(endpoint, "locked.txt")) != "retry after unlocking")
+                throw new Exception("A locked rename lost its original before upload.");
+        }
+        while (session.Status.Pending != 0 || session.Status.Error is not null)
+            await Task.Delay(50, deadline.Token);
+        if (await http.GetStringAsync(new Uri(endpoint, "renamed-locked.txt")) != "retry after unlocking and edited" ||
+            (await remote.ListAsync(all, deadline.Token)).Entries.ContainsKey("locked.txt"))
+            throw new Exception("Unlocking did not complete both sides of the rename before polling.");
+        checks.Add("a locked rename retains the original until the edited destination uploads");
+        Console.WriteLine("PASS: " + checks[^1]);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
         session.Paused = true;
         var beforeRecovery = session.Status.LastSync;
         var pausedFilename = Path.Combine(root, "paused-local.txt");
@@ -290,7 +366,7 @@ try
         catch (IOException) { }
         await Task.Delay(500);
         if (session.Status.Error is null || session.Status.LastSync != beforeRecovery ||
-            session.Status.Phase == "Synchronizing")
+            session.Status.Phase == "Checking for changes")
             throw new Exception("A paused download error was hidden or started an automatic synchronization pass.");
         using (var response = await http.GetAsync(new Uri(endpoint, "paused-local.txt")))
             if (response.StatusCode != System.Net.HttpStatusCode.NotFound)

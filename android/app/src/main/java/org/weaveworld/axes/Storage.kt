@@ -90,6 +90,8 @@ interface AxesDao {
     @Query("DELETE FROM operations WHERE id=:id") fun removeOperation(id: String)
     @Query("DELETE FROM documents WHERE id=:id") fun removeDocument(id: String)
     @Query("DELETE FROM connections WHERE id=:id") fun removeConnection(id: String)
+    @Query("DELETE FROM collections WHERE connectionId=:id AND (path=:path OR substr(path,1,length(:path)+1)=:path||'/')")
+    fun removeCollectionTree(id: String, path: String)
     @Query("DELETE FROM collections WHERE connectionId=:id") fun removeCollections(id: String)
     @Query("DELETE FROM events WHERE connectionId=:id") fun removeEvents(id: String)
     @Query("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 200)") fun trimEvents()
