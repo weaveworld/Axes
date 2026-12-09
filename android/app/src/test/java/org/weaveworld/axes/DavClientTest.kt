@@ -51,11 +51,35 @@ class DavClientTest {
     }
 
     @Test fun unsupportedReportsFallBackToDepthOnePropfind() {
-        server.enqueue(MockResponse().setResponseCode(405))
-        server.enqueue(MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d='DAV:'>${entry("/dav/one", "&quot;1&quot;")}</d:multistatus>"))
+        server.enqueue(MockResponse().setResponseCode(405).setBody("<!DOCTYPE html><html>Unsupported REPORT</html>"))
+        server.enqueue(MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:">
+            ${entry("/dav/", "").replace("<d:resourcetype/>", "<d:resourcetype><d:collection/></d:resourcetype>")}
+            ${entry("/dav/one", "&quot;1&quot;")}</d:multistatus>"""))
         val listing = client.list("", "old")
         assertTrue(listing.full); assertNull(listing.token); assertEquals("one", listing.entries.single().path)
         server.takeRequest(); assertEquals("1", server.takeRequest().getHeader("Depth"))
+    }
+
+    @Test fun incompleteSnapshotsAndFailedDeltasCannotAdvanceState() {
+        server.enqueue(MockResponse().setResponseCode(501).setBody("unsupported"))
+        server.enqueue(MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d='DAV:'/>"))
+        assertThrows(java.io.IOException::class.java) { client.list("", "old") }
+        server.enqueue(MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:">
+            <d:response><d:href>/dav/file</d:href><d:status>HTTP/1.1 503 Busy</d:status></d:response>
+            <d:sync-token>next</d:sync-token></d:multistatus>"""))
+        assertThrows(java.io.IOException::class.java) { client.list("", "old") }
+    }
+
+    @Test fun partialTransferResponsesAreNotSuccess() {
+        val file = File.createTempFile("axes", "test")
+        try {
+            server.enqueue(MockResponse().setResponseCode(206).setBody("part"))
+            assertThrows(DavException::class.java) { client.download("a", file) }
+            server.enqueue(MockResponse().setResponseCode(207))
+            assertThrows(DavException::class.java) { client.delete("a", "\"v1\"") }
+            server.enqueue(MockResponse().setResponseCode(207))
+            assertThrows(DavException::class.java) { client.move("a", "b", "\"v1\"") }
+        } finally { file.delete() }
     }
 
     @Test fun collectionRequestsUseTrailingSlashAndPartialPropfindFails() {
@@ -86,6 +110,18 @@ class DavClientTest {
             server.enqueue(MockResponse().setResponseCode(404)); client.delete("a", "\"base\"")
             assertEquals("\"base\"", server.takeRequest().getHeader("If-Match"))
         } finally { file.delete() }
+    }
+
+    @Test fun proxyRenameRetryPreservesBothPreconditions() {
+        server.enqueue(MockResponse().setResponseCode(502))
+        server.enqueue(MockResponse().setResponseCode(201))
+        client.move("old", "new name", "\"base\"")
+        val first = server.takeRequest()
+        val second = server.takeRequest()
+        assertEquals(server.url("/dav/new%20name").toString(), first.getHeader("Destination"))
+        assertEquals("/dav/new%20name", second.getHeader("Destination"))
+        assertEquals("F", second.getHeader("Overwrite"))
+        assertEquals("\"base\"", second.getHeader("If-Match"))
     }
 
     @Test fun staleWriteIsReportedAsConflict() {

@@ -26,6 +26,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     private val content = File(context.filesDir, "content").apply { mkdirs() }
     private val payloads = File(context.filesDir, "pending").apply { mkdirs() }
     private val edits = File(context.filesDir, "edits").apply { mkdirs() }
+    private val openEditors = mutableSetOf<String>()
     @Volatile private var recovered = false
 
     suspend fun addConnection(name: String, url: String, username: String, password: String): String = withContext(Dispatchers.IO) {
@@ -49,6 +50,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         syncGate.withLock {
             gate.withLock {
                 val connection = dao.connection(id) ?: throw IOException("Connection no longer exists")
+                require(username == connection.username) { "Add a separate connection for another account" }
                 val listing = DavClient(connection.url, username, password).list("", dao.collection(id, "")?.token)
                 vault.save(id, password)
                 db.runInTransaction {
@@ -65,12 +67,16 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             gate.withLock {
                 recoverEdits()
                 require(dao.operations(id).isEmpty()) { "Resolve pending transfers before removing this connection" }
-                require(edits.listFiles().orEmpty().none { it.extension == "json" &&
-                    dao.document(JSONObject(it.readText()).getString("documentId"))?.connectionId == id }) {
+                require(openEditors.none { dao.document(it)?.connectionId == id }) {
                     "Close editors before removing this connection"
                 }
-                dao.documents(id).forEach { File(content, it.id).delete(); dao.removeDocument(it.id) }
-                dao.removeCollections(id); dao.removeEvents(id); dao.removeConnection(id); vault.remove(id)
+                val documents = dao.documents(id)
+                db.runInTransaction {
+                    documents.forEach { dao.removeDocument(it.id) }
+                    dao.removeCollections(id); dao.removeEvents(id); dao.removeConnection(id)
+                }
+                documents.forEach { File(content, it.id).delete() }
+                vault.remove(id)
                 notifyDocuments()
             }
         }
@@ -94,20 +100,36 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
 
     private fun applyListing(connectionId: String, path: String, listing: DavListing) {
         val old = dao.children(connectionId, if (path.isEmpty()) "" else "$path/").associateBy(Document::path)
+        val pending = dao.operations(connectionId).associateBy(Operation::documentId)
         val parentPinned = dao.documentAt(connectionId, path)?.pinned == true
         listing.entries.forEach { entry ->
-            val document = old[entry.path] ?: Document(UUID.randomUUID().toString(), connectionId, entry.path, entry.directory)
-            dao.put(document.copy(directory = entry.directory, etag = entry.etag, size = entry.size,
-                modified = entry.modified, remote = true, pinned = document.pinned || parentPinned,
-                stale = document.stale || document.cached && !document.dirty && if (entry.etag != null)
-                    document.contentEtag != entry.etag else document.size != entry.size || document.modified != entry.modified,
-                error = if (document.dirty) document.error else null))
+            val existing = old[entry.path]
+            // A new server file at a previously deleted path must not evict the only remaining local copy.
+            val document = if (existing != null && !existing.remote && existing.cached && !existing.dirty &&
+                existing.id !in pending && existing.id !in openEditors && !existing.directory) {
+                val retainedPath = "${existing.path} (retained ${existing.id})"
+                dao.put(existing.copy(path = retainedPath))
+                null
+            } else existing
+            val current = document ?: Document(UUID.randomUUID().toString(), connectionId, entry.path, entry.directory)
+            if (current.directory != entry.directory) throw IOException("File and folder conflict: ${entry.path}")
+            dao.put(current.copy(etag = entry.etag, size = if (current.dirty) current.size else entry.size,
+                modified = if (current.dirty) current.modified else entry.modified,
+                remote = true, pinned = current.pinned || parentPinned,
+                stale = current.stale || current.cached && !current.dirty && (entry.etag == null ||
+                    entry.etag.startsWith("W/") || current.contentEtag != entry.etag),
+                error = pending[current.id]?.error))
         }
         val removed = listing.deleted + if (listing.full) old.keys - listing.entries.map(DavEntry::path).toSet() else emptySet()
         removed.forEach { deleted ->
-            dao.subtree(connectionId, deleted).forEach { document ->
-                if (document.remote) dao.put(document.copy(remote = false,
-                    error = if (document.cached || document.dirty) "Deleted remotely; local copy retained" else null))
+            if (old[deleted]?.directory == true) dao.removeCollectionTree(connectionId, deleted)
+            for (document in dao.subtree(connectionId, deleted).sortedByDescending { it.path.length }) {
+                // Remove empty metadata, but retain local bytes, editor leases, pending work and their parents.
+                val retain = document.cached || document.dirty || document.id in pending || document.id in openEditors ||
+                    document.directory && dao.children(connectionId, "${document.path}/").isNotEmpty()
+                if (!retain) dao.removeDocument(document.id)
+                else if (document.remote) dao.put(document.copy(remote = false,
+                    error = pending[document.id]?.error ?: "Deleted remotely; local copy retained"))
             }
         }
         // The metadata snapshot and its token are committed in the same Room transaction.
@@ -194,7 +216,6 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             val path = if (parent.isEmpty()) name else "$parent/$name"
             require(dao.documentAt(connectionId, path) == null) { "A file with this name already exists" }
             val document = Document(UUID.randomUUID().toString(), connectionId, path, false, remote = false)
-            dao.put(document)
             stage(document, source, null, null)
             requestSync(context)
             document.id
@@ -220,11 +241,10 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             recoverEdits()
             val document = dao.document(id) ?: return@withLock
             require(!document.directory) { "Folder deletion is not supported yet" }
-            require(edits.listFiles().orEmpty().filter { it.extension == "json" }.none {
-                JSONObject(it.readText()).getString("documentId") == id }) { "Close the editor first" }
+            require(id !in openEditors) { "Close the editor first" }
             require(dao.documentOperations(id).isEmpty()) { "Wait for pending transfers first" }
             if (!document.remote) {
-                File(content, id).delete(); dao.removeDocument(id)
+                dao.removeDocument(id); File(content, id).delete()
             } else {
                 require(!document.etag.isNullOrEmpty()) { "Server did not provide an ETag; safe deletion is unavailable" }
                 dao.put(Operation(UUID.randomUUID().toString(), id, document.connectionId, "DELETE", document.path, baseEtag = document.etag))
@@ -238,8 +258,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             recoverEdits()
             val document = dao.document(id) ?: return@withLock
             require(!document.directory) { "Folder renaming is not supported yet" }
-            require(edits.listFiles().orEmpty().filter { it.extension == "json" }.none {
-                JSONObject(it.readText()).getString("documentId") == id }) { "Close the editor first" }
+            require(id !in openEditors) { "Close the editor first" }
             require(name.isNotBlank() && '/' !in name && name != "." && name != "..") { "Choose a valid name" }
             require(dao.documentOperations(id).isEmpty()) { "Wait for pending transfers first" }
             val destination = if (document.parent.isEmpty()) name else "${document.parent}/$name"
@@ -255,8 +274,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         gate.withLock {
             recoverEdits()
             val document = dao.document(id) ?: return@withLock
-            require(edits.listFiles().orEmpty().filter { it.extension == "json" }.none {
-                JSONObject(it.readText()).getString("documentId") == id }) { "Close the editor first" }
+            require(id !in openEditors) { "Close the editor first" }
             val operations = dao.documentOperations(id)
             if (operations.isEmpty()) return@withLock
             require(!document.directory || dao.children(document.connectionId, "${document.path}/").isEmpty()) {
@@ -277,8 +295,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun beginEdit(id: String, truncate: Boolean): EditLease = withContext(Dispatchers.IO) {
         gate.withLock {
             recoverEdits()
-            require(edits.listFiles().orEmpty().filter { it.extension == "json" }.none {
-                JSONObject(it.readText()).getString("documentId") == id }) { "This file is already open for editing" }
+            require(id !in openEditors) { "This file is already open for editing" }
             require(dao.document(id) != null && dao.documentOperations(id).none { it.kind != "UPLOAD" }) {
                 "Wait for the pending operation first"
             }
@@ -287,35 +304,66 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             val file = File(edits, UUID.randomUUID().toString())
             if (truncate) file.writeBytes(ByteArray(0)) else cached.copyTo(file)
             val lease = EditLease(file, id, document.contentEtag, document.contentHash)
-            File(edits, "${file.name}.json").writeText(JSONObject().put("documentId", id)
+            val journal = File(edits, "${file.name}.tmp")
+            journal.writeText(JSONObject().put("documentId", id).put("truncate", truncate)
                 .put("baseEtag", lease.baseEtag ?: JSONObject.NULL).put("baseHash", lease.baseHash ?: JSONObject.NULL).toString())
+            check(journal.renameTo(File(edits, "${file.name}.json"))) { "Cannot record editor state" }
+            openEditors.add(id)
             lease
         }
     }
 
-    suspend fun finishEdit(lease: EditLease) = withContext(Dispatchers.IO) {
+    suspend fun finishEdit(lease: EditLease, failed: Boolean = false) = withContext(Dispatchers.IO) {
         gate.withLock {
-            val document = dao.document(lease.documentId) ?: throw IOException("Connection was removed while editing")
-            if (lease.file.exists() && sha256(lease.file) != lease.baseHash) stage(document, lease.file, lease.baseEtag, lease.baseHash)
-            lease.file.delete(); File(edits, "${lease.file.name}.json").delete()
+            val journal = File(edits, "${lease.file.name}.json")
+            val metadata = if (failed) File(edits, "${lease.file.name}.failed").also {
+                check(journal.renameTo(it)) { "Cannot record editor failure" }
+            } else journal
+            try {
+                completeEdit(lease, failed)
+                metadata.delete()
+            } finally { openEditors.remove(lease.documentId) }
         }
-        requestSync(context)
+        if (!failed) requestSync(context)
         notifyDocuments()
+    }
+
+    private fun completeEdit(lease: EditLease, incomplete: Boolean) {
+        val document = dao.document(lease.documentId) ?: throw IOException("Connection was removed while editing")
+        val file = lease.file
+        if (!file.exists()) return
+        val hash = sha256(file)
+        if (hash != lease.baseHash) {
+            if (!incomplete) stage(document, file, lease.baseEtag, lease.baseHash)
+            else if (file.length() > 0) {
+                // A failed writer may have produced only a prefix. Keep it accessible without replacing the original.
+                val path = document.path + " (recovered ${file.name})"
+                file.copyTo(File(content, file.name), overwrite = true)
+                dao.put(Document(file.name, document.connectionId, path, false, remote = false, pinned = true,
+                    cached = true, contentHash = hash, size = file.length(), error = "Incomplete edit retained locally"))
+            }
+            if (incomplete) dao.put(Event(connectionId = document.connectionId,
+                message = "Editor did not finish saving ${document.name}. Original unchanged.", error = true))
+        }
+        file.delete()
     }
 
     private fun recoverEdits() {
         if (recovered) return
-        edits.listFiles().orEmpty().filter { it.extension == "json" }.forEach { metadata ->
-            val json = JSONObject(metadata.readText())
+        edits.listFiles().orEmpty().filter { it.extension == "json" || it.extension == "failed" }.forEach { metadata ->
+            val json = try { JSONObject(metadata.readText()) } catch (_: org.json.JSONException) { null }
+            val id = json?.optString("documentId")
+            if (json == null || id.isNullOrEmpty()) {
+                metadata.renameTo(File(edits, "${metadata.nameWithoutExtension}.invalid"))
+                dao.put(Event(connectionId = "", message = "Damaged editor record retained: ${metadata.name}", error = true))
+                return@forEach
+            }
             val file = File(edits, metadata.nameWithoutExtension)
-            val document = dao.document(json.getString("documentId"))
-            if (document != null && file.exists()) {
-                val hash = json.optString("baseHash").takeUnless { it.isEmpty() || it == "null" }
-                if (sha256(file) != hash) {
-                    stage(document, file, json.optString("baseEtag").takeUnless { it.isEmpty() || it == "null" }, hash)
-                    dao.put(Event(connectionId = document.connectionId, message = "Recovered interrupted edit: ${document.name}"))
-                }
-                file.delete(); metadata.delete()
+            if (dao.document(id) != null && id !in openEditors) {
+                val lease = EditLease(file, id, json.optString("baseEtag").takeUnless { it.isEmpty() || it == "null" },
+                    json.optString("baseHash").takeUnless { it.isEmpty() || it == "null" })
+                completeEdit(lease, metadata.extension == "failed" || json.optBoolean("truncate") || file.length() == 0L)
+                metadata.delete()
             }
         }
         recovered = true
@@ -397,7 +445,9 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                 }
                             }
                         }
-                        dao.synced(connection.id, System.currentTimeMillis())
+                        val failed = dao.operations(connection.id).firstOrNull { it.error != null }
+                        if (failed == null) dao.synced(connection.id, System.currentTimeMillis())
+                        else dao.syncFailed(connection.id, "${failed.path}: ${failed.error}")
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         successful = false
@@ -451,12 +501,15 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                 val name = document.name.take(dot) + " (conflict ${System.currentTimeMillis()})" + document.name.drop(dot)
                                 val path = if (document.parent.isEmpty()) name else "${document.parent}/$name"
                                 val conflict = Document(UUID.randomUUID().toString(), document.connectionId, path, false, remote = false, pinned = true)
-                                dao.put(conflict); stage(conflict, payload, null, null)
-                                dao.put(document.copy(dirty = false, cached = false, contentEtag = null, contentHash = null,
-                                    etag = tag, remote = true, error = "Local edit preserved as $name"))
+                                db.runInTransaction {
+                                    stage(conflict, payload, null, null)
+                                    dao.put(document.copy(dirty = false, cached = false, contentEtag = null, contentHash = null,
+                                        etag = tag, remote = true, error = "Local edit preserved as $name"))
+                                    dao.removeOperation(operation.id)
+                                    dao.put(Event(connectionId = document.connectionId, message = "Conflict preserved: $name"))
+                                }
                                 File(content, document.id).delete()
-                                dao.removeOperation(operation.id); payload.delete()
-                                dao.put(Event(connectionId = document.connectionId, message = "Conflict preserved: $name"))
+                                payload.delete()
                                 return
                             }
                         }
@@ -469,25 +522,42 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 db.runInTransaction {
                     dao.put(dao.document(document.id)!!.copy(remote = true, dirty = false, etag = tag, contentEtag = tag,
                         contentHash = hash, size = payload.length(), stale = false, error = null))
+                    dao.removeOperation(operation.id)
                 }
-                dao.removeOperation(operation.id); payload.delete()
+                payload.delete()
             }
             "MKCOL" -> {
                 try { client.mkdir(operation.path) } catch (e: DavException) {
                     if (e.status != 405 || client.stat(operation.path, true)?.directory != true) throw e
                 }
-                dao.put(document.copy(remote = true, error = null)); dao.removeOperation(operation.id)
+                db.runInTransaction {
+                    dao.put(document.copy(remote = true, error = null))
+                    dao.removeOperation(operation.id)
+                }
             }
             "DELETE" -> {
                 client.delete(operation.path, operation.baseEtag!!)
-                dao.removeOperation(operation.id); dao.removeDocument(document.id); File(content, document.id).delete()
+                db.runInTransaction {
+                    dao.removeOperation(operation.id)
+                    dao.removeDocument(document.id)
+                }
+                File(content, document.id).delete()
             }
             "MOVE" -> {
+                val destination = operation.destination!!
+                val occupied = dao.documentAt(document.connectionId, destination)
+                require(occupied == null || occupied.id == document.id ||
+                    !occupied.cached && occupied.remote && !occupied.directory && occupied.etag == operation.baseEtag &&
+                    occupied.id !in openEditors && dao.documentOperations(occupied.id).isEmpty()) {
+                    "Another file already uses the rename destination"
+                }
                 val source = client.stat(operation.path)
-                if (source != null) client.move(operation.path, operation.destination!!, operation.baseEtag!!)
-                else require(client.stat(operation.destination!!)?.etag == operation.baseEtag) { "Cannot verify interrupted rename" }
-                db.runInTransaction { dao.put(dao.document(document.id)!!.copy(path = operation.destination!!, error = null)) }
-                dao.removeOperation(operation.id)
+                if (source != null) client.move(operation.path, destination, operation.baseEtag!!)
+                else require(client.stat(destination)?.etag == operation.baseEtag) { "Cannot verify interrupted rename" }
+                db.runInTransaction {
+                    dao.put(dao.document(document.id)!!.copy(path = destination, error = null))
+                    dao.removeOperation(operation.id)
+                }
             }
         }
         dao.put(Event(connectionId = document.connectionId, message = "${operation.kind.lowercase().replaceFirstChar(Char::uppercase)}: ${document.name}"))
