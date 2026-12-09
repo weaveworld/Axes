@@ -247,7 +247,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.1.20261207-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.2.20261209-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -263,10 +263,10 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Windows installer workflow can be run manually to produce downloadable build artifacts. Pushing a version tag
-matching the shared version (for example `@1.1.20261207`) builds/tests the app and attaches the installer and checksum to a
+matching the shared version (for example `@1.2.20261209`) builds/tests the app and attaches the installer and checksum to a
 GitHub Release. These builds are unsigned; code signing requires a separately configured signing identity.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.1.0.0` and `FileVersion` splits the date as `1.1.2026.1207`.
+so `AssemblyVersion` is `1.2.0.0` and `FileVersion` splits the date as `1.2.2026.1209`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
 `./windows/installer/test.ps1` checks per-user installation, startup selection, updating a running instance,
