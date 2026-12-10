@@ -271,6 +271,19 @@ GitHub Release. These builds are unsigned; code signing requires a separately co
 so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1209`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
+Upgrades reuse the stable `AppId=Axes`, previous installation directory and startup preference. Setup stops Axes
+with `--shutdown`, replaces the program files and offers to launch the updated app. It does not run uninstall
+cleanup. Connections in `%LOCALAPPDATA%/Axes/settings.json`, Credential Manager entries, local files, Explorer
+registrations and `.axes-sync` queues stay in place. Future settings/database changes must migrate retained data
+instead of resetting it. The storage formats are unchanged by this installer update.
+
+`./windows/installer/test-upgrade.ps1` builds the older `@1.2.20261209` installer and CLI, creates a failed upload
+with that older engine, and upgrades to the current installer. It checks retained settings, credentials, startup
+choice and queued bytes, then uses the installed update to complete the upload. Exit Axes first. When an Axes
+installation already exists, the check upgrades that installation and preserves its normal settings. Otherwise it
+creates and removes a test installation. `-PreviousRef` selects another older revision and `-Installer` reuses a
+previously built current installer. The Windows workflow runs this check after its installer lifecycle check.
+
 `./windows/installer/test.ps1` checks per-user installation, startup selection, updating a running instance,
 aborting removal when cleanup cannot run, and uninstalling without changing retained files/settings. Run it in a
 Windows profile without an existing Axes installation, configured connections, shortcut or startup entry.

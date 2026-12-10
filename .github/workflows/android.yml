@@ -2,6 +2,11 @@ name: Android
 
 on:
   workflow_dispatch:
+    inputs:
+      signed_release:
+        description: Build an APK using the persistent release key
+        type: boolean
+        default: false
   push:
     branches: [develop]
     paths: ['android/**', '.github/workflows/android.yml']
@@ -32,4 +37,28 @@ jobs:
         with:
           name: Axes-Android-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Build signed release
+        if: inputs.signed_release
+        working-directory: android
+        env:
+          AXES_ANDROID_KEYSTORE_BASE64: ${{ secrets.AXES_ANDROID_KEYSTORE_BASE64 }}
+          AXES_ANDROID_KEYSTORE: ${{ runner.temp }}/axes-release.jks
+          AXES_ANDROID_STORE_PASSWORD: ${{ secrets.AXES_ANDROID_STORE_PASSWORD }}
+          AXES_ANDROID_KEY_ALIAS: ${{ secrets.AXES_ANDROID_KEY_ALIAS }}
+          AXES_ANDROID_KEY_PASSWORD: ${{ secrets.AXES_ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$AXES_ANDROID_KEYSTORE_BASE64"
+          test -n "$AXES_ANDROID_STORE_PASSWORD"
+          test -n "$AXES_ANDROID_KEY_ALIAS"
+          test -n "$AXES_ANDROID_KEY_PASSWORD"
+          trap 'rm -f "$AXES_ANDROID_KEYSTORE"' EXIT
+          printf '%s' "$AXES_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$AXES_ANDROID_KEYSTORE"
+          chmod 600 "$AXES_ANDROID_KEYSTORE"
+          sh ./gradlew :app:assembleRelease --console=plain
+      - uses: actions/upload-artifact@v7
+        if: inputs.signed_release
+        with:
+          name: Axes-Android-release
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

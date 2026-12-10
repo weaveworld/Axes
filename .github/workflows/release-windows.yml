@@ -13,6 +13,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: windows/global.json
@@ -40,6 +42,9 @@ jobs:
       - name: Test installer lifecycle
         shell: pwsh
         run: ./windows/installer/test.ps1
+      - name: Test upgrade from previous release
+        shell: pwsh
+        run: ./windows/installer/test-upgrade.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: Axes-Windows-installer

@@ -16,3 +16,4 @@ android/**/build/
 android/artifacts/
 android/**/*.jks
 android/**/*.keystore
+android/signing.properties
