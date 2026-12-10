@@ -1,12 +1,20 @@
-name: Windows installer
+name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag to rebuild and add missing release assets to
+        type: string
+        default: ''
   push:
     tags: ['@*']
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 jobs:
   installer:
@@ -15,14 +23,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: windows/global.json
       - name: Check release version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = ([xml](Get-Content windows/Directory.Build.props -Raw)).Project.PropertyGroup.Version
           if ($env:RELEASE_TAG -cne "@$version") { throw 'The tag must match Directory.Build.props.' }
@@ -50,12 +57,79 @@ jobs:
           name: Axes-Windows-installer
           path: windows/artifacts/installer/*
           if-no-files-found: error
-      - name: Publish tagged release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: graalvm-community
+          java-version: '25'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install SDK packages
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag
+        working-directory: android
+        run: |
+          version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          test "$RELEASE_TAG" = "@$version"
+      - name: Test and build signed APK
+        working-directory: android
+        env:
+          AXES_ANDROID_KEYSTORE_BASE64: ${{ secrets.AXES_ANDROID_KEYSTORE_BASE64 }}
+          AXES_ANDROID_KEYSTORE: ${{ runner.temp }}/axes-release.jks
+          AXES_ANDROID_STORE_PASSWORD: ${{ secrets.AXES_ANDROID_STORE_PASSWORD }}
+          AXES_ANDROID_KEY_ALIAS: ${{ secrets.AXES_ANDROID_KEY_ALIAS }}
+          AXES_ANDROID_KEY_PASSWORD: ${{ secrets.AXES_ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in AXES_ANDROID_KEYSTORE_BASE64 AXES_ANDROID_STORE_PASSWORD AXES_ANDROID_KEY_ALIAS AXES_ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then echo "::error::Missing signing secret $name"; exit 1; fi
+          done
+          umask 077
+          trap 'rm -f "$AXES_ANDROID_KEYSTORE"' EXIT
+          printf '%s' "$AXES_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$AXES_ANDROID_KEYSTORE"
+          sh ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease --console=plain
+          version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          mkdir -p artifacts
+          cp app/build/outputs/apk/release/app-release.apk "artifacts/Axes-Android-$version.apk"
+          cd artifacts
+          sha256sum "Axes-Android-$version.apk" > "Axes-Android-$version.apk.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Axes-Android-release
+          path: android/artifacts/*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag
+    needs: [installer, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Axes-*
+          merge-multiple: true
+          path: release
+      - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $assets = @(Get-ChildItem windows/artifacts/installer -File | ForEach-Object FullName)
-          gh release create $env:RELEASE_TAG @assets --verify-tag --generate-notes --title "Axes $env:RELEASE_TAG"
+          assets=(release/*)
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            mapfile -t existing < <(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+            for asset in "${assets[@]}"; do
+              if ! printf '%s\n' "${existing[@]}" | grep -Fxq -- "$(basename "$asset")"; then
+                gh release upload "$RELEASE_TAG" "$asset"
+              fi
+            done
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes --title "Axes $RELEASE_TAG"
+          fi
