@@ -44,8 +44,38 @@ adb install -r artifacts/Axes-android-debug.apk
 On Linux/macOS, use `sh ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`.
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. PowerShell also copies it to
 `artifacts/Axes-android-debug.apk` and writes its SHA-256 checksum. Generated files and signing keys are ignored.
-The APK is signed with the SDK's development key. A distributable release needs a separately protected
-release signing key; do not commit one. No Play Store publication is configured.
+The debug APK is signed with the SDK's development key. No Play Store publication is configured.
+
+## Signed releases and updates
+
+Keep `org.weaveworld.axes` and the signing identity unchanged across releases. Increase `versionCode` for each
+release. Android replaces the installed APK while retaining Room data, encrypted credentials, offline files,
+editor journals and pending uploads. Install with `adb install -r`; uninstalling removes private application data.
+
+On Windows, run `./create-signing-key.ps1` once with `JAVA_HOME` pointing at the Java 25 JDK. It creates a persistent
+key under `%LOCALAPPDATA%/Axes/Signing` and a gitignored `signing.properties`. Back up both securely. The script
+refuses to overwrite an existing key. You can instead copy `signing.properties.example` and supply an existing key.
+The password is saved and protected before key generation. Failed creation removes the new key before removing
+its password record, so a failed cleanup leaves the credentials available. `./test-signing-key.ps1` checks write
+failures, partial key generation, failures after generation and successful retries using isolated test keys.
+Build with `./build.ps1 -Release` to produce `artifacts/Axes-android.apk` and its SHA-256 checksum. Release builds
+require a configured key and never fall back to debug signing. Do not commit the key or its passwords.
+
+For GitHub Actions, configure `AXES_ANDROID_KEYSTORE_BASE64` with the base64-encoded keystore and the secrets
+`AXES_ANDROID_STORE_PASSWORD`, `AXES_ANDROID_KEY_ALIAS` and `AXES_ANDROID_KEY_PASSWORD`. Manually run the Android
+workflow with **signed_release** enabled. The keystore is decoded into a temporary file and removed after building.
+Local builds can also use `AXES_ANDROID_KEYSTORE`, `AXES_ANDROID_STORE_PASSWORD`, `AXES_ANDROID_KEY_ALIAS` and
+`AXES_ANDROID_KEY_PASSWORD` environment variables instead of `signing.properties`.
+
+An existing debug APK has a different signing identity and cannot directly update to a newly generated release key.
+Keep using the original key when preserving an existing installation. The upgrade test re-signs only its old test
+artifact to exercise a consistent release identity on a disposable emulator.
+
+Run `./test-upgrade.ps1 -PreviousApk <older-apk> -Serial emulator-5580` on a disposable emulator without Axes data.
+The test seeds the older app, replaces it with the signed release, checks settings, credentials, offline files,
+the sync token and queued bytes, and then resumes the pending upload. It never uninstalls between the two versions.
+The database schema is unchanged in this release. Future Room schema changes require a versioned migration and
+this upgrade test. Do not enable destructive migration or delete the existing database during startup.
 
 ## Tests
 

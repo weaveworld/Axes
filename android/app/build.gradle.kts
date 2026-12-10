@@ -1,8 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
 }
+
+val signing = Properties().apply {
+    rootProject.file("signing.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+val keystorePath = System.getenv("AXES_ANDROID_KEYSTORE") ?: signing.getProperty("storeFile")
 
 android {
     namespace = "org.weaveworld.axes"
@@ -11,9 +18,18 @@ android {
         applicationId = "org.weaveworld.axes"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.3.20261209"
+        versionCode = 4
+        versionName = "1.3.20261210"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    if (keystorePath != null) {
+        signingConfigs.create("release") {
+            storeFile = rootProject.file(keystorePath)
+            storePassword = System.getenv("AXES_ANDROID_STORE_PASSWORD") ?: signing.getProperty("storePassword")
+            keyAlias = System.getenv("AXES_ANDROID_KEY_ALIAS") ?: signing.getProperty("keyAlias")
+            keyPassword = System.getenv("AXES_ANDROID_KEY_PASSWORD") ?: signing.getProperty("keyPassword")
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("release")
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -21,6 +37,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     testOptions { unitTests.isReturnDefaultValues = true }
+}
+tasks.matching { it.name == "validateSigningRelease" || it.name == "packageRelease" }.configureEach {
+    doFirst { check(keystorePath != null) { "Configure release signing using signing.properties or AXES_ANDROID_* variables" } }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }

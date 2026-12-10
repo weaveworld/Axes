@@ -1,0 +1,6 @@
+# Copy to signing.properties, which is gitignored. Keep a secure backup of this file and the keystore.
+# Use forward slashes in storeFile. Never publish either file.
+storeFile=C:/Users/your-name/AppData/Local/Axes/Signing/axes-release.jks
+storePassword=replace-with-your-store-password
+keyAlias=axes
+keyPassword=replace-with-your-key-password

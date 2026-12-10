@@ -249,7 +249,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.3.20261209-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.3.20261210-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -265,11 +265,32 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Windows installer workflow can be run manually to produce downloadable build artifacts. Pushing a version tag
-matching the shared version (for example `@1.3.20261209`) builds/tests the app and attaches the installer and checksum to a
+matching the shared version (for example `@1.3.20261210`) builds/tests the app and attaches the installer and checksum to a
 GitHub Release. These builds are unsigned; code signing requires a separately configured signing identity.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1209`.
+so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1210`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
+
+Upgrades reuse the stable `AppId=Axes`, previous installation directory and startup preference. Setup stops Axes
+with `--shutdown`, replaces the program files and offers to launch the updated app. It does not run uninstall
+cleanup. Connections in `%LOCALAPPDATA%/Axes/settings.json`, Credential Manager entries, local files, Explorer
+registrations and `.axes-sync` queues stay in place. Future settings/database changes must migrate retained data
+instead of resetting it. The storage formats are unchanged by this installer update.
+
+`./windows/installer/test-upgrade.ps1` builds the older `@1.2.20261209` installer and CLI, creates a failed upload
+with that older engine, and upgrades to the current installer. It checks retained settings, credentials, startup
+choice and queued bytes, then uses the installed update to complete the upload. Exit Axes first. When an Axes
+installation already exists, the check upgrades that installation and preserves its normal settings. Otherwise it
+creates and removes a test installation. `-PreviousRef` selects another older revision and `-Installer` reuses a
+previously built current installer. The Windows workflow runs this check after its installer lifecycle check.
+If the upgrade fails after replacing an existing installation, the helper reapplies the current installer before
+returning the failure. A profile containing portable Cloud Files connections without an installer registration
+must be tested in an isolated Windows profile, because uninstall cleanup would detach those real connections.
+`./windows/installer/test-recovery.ps1 -PreviousInstaller <old-setup> -Installer <current-setup> -PreviousCli <old-cli.dll>`
+checks that portable settings are protected and that an injected installer failure restores an existing installation.
+Run it with Axes closed and a current registered installation. It reuses the artifacts produced by the upgrade check.
+`./windows/installer/test-recovery-timeout.ps1` independently checks successful, failed and stalled recovery using
+harmless installer fixtures. It verifies process-tree termination and temporary credential cleanup on every path.
 
 `./windows/installer/test.ps1` checks per-user installation, startup selection, updating a running instance,
 aborting removal when cleanup cannot run, and uninstalling without changing retained files/settings. Run it in a
