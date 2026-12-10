@@ -82,13 +82,7 @@ try
             setup.ArgumentList.Add(startupSelected ? "/TASKS=startup" : "/TASKS=");
         }
         using var process = Process.Start(setup)!;
-        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(3)); }
-        catch (TimeoutException)
-        {
-            process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
-            throw;
-        }
+        await WaitForInstallerAsync(process);
         if (process.ExitCode != 0) throw new Exception("Installer failed.");
         if (pass == 1)
         {
@@ -150,25 +144,40 @@ finally
     }
     finally
     {
-        if (restoreInstallation)
+        try
         {
-            var recovery = new ProcessStartInfo(Path.GetFullPath(args[1])) { UseShellExecute = false, CreateNoWindow = true };
-            foreach (var argument in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-                "/DIR=" + installDirectory, startupSelected ? "/TASKS=startup" : "/TASKS=",
-                "/LOG=" + Path.Combine(root, "restore.log") }) recovery.ArgumentList.Add(argument);
-            using var process = Process.Start(recovery)!;
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(3));
-            if (process.ExitCode != 0 || FileVersionInfo.GetVersionInfo(Path.Combine(installDirectory, "Axes.exe")).FileVersion !=
-                FileVersionInfo.GetVersionInfo(typeof(DesktopSettings).Assembly.Location).FileVersion)
-                throw new Exception("Could not restore the current installation. Run the current installer before using Axes.");
-            Console.WriteLine("PASS: restored the current installation after the failed upgrade check");
+            if (restoreInstallation)
+            {
+                var recovery = new ProcessStartInfo(Path.GetFullPath(args[1])) { UseShellExecute = false, CreateNoWindow = true };
+                foreach (var argument in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                    "/DIR=" + installDirectory, startupSelected ? "/TASKS=startup" : "/TASKS=",
+                    "/LOG=" + Path.Combine(root, "restore.log") }) recovery.ArgumentList.Add(argument);
+                using var process = Process.Start(recovery)!;
+                await WaitForInstallerAsync(process);
+                if (process.ExitCode != 0 || FileVersionInfo.GetVersionInfo(Path.Combine(installDirectory, "Axes.exe")).FileVersion !=
+                    FileVersionInfo.GetVersionInfo(typeof(DesktopSettings).Assembly.Location).FileVersion)
+                    throw new Exception("Could not restore the current installation. Run the current installer before using Axes.");
+                Console.WriteLine("PASS: restored the current installation after the failed upgrade check");
+            }
         }
-        WindowsCredentials.Delete(id);
+        finally { WindowsCredentials.Delete(id); }
         if (!installed && File.Exists(Path.Combine(installDirectory, "unins000.exe")))
         {
             using var remove = Process.Start(new ProcessStartInfo(Path.Combine(installDirectory, "unins000.exe"),
                 "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART") { UseShellExecute = false, CreateNoWindow = true })!;
             await remove.WaitForExitAsync();
         }
+    }
+}
+
+static async Task WaitForInstallerAsync(Process process)
+{
+    try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(3)); }
+    catch (TimeoutException)
+    {
+        try { process.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) when (process.HasExited) { }
+        await process.WaitForExitAsync();
+        throw;
     }
 }

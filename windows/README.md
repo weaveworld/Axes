@@ -289,6 +289,8 @@ must be tested in an isolated Windows profile, because uninstall cleanup would d
 `./windows/installer/test-recovery.ps1 -PreviousInstaller <old-setup> -Installer <current-setup> -PreviousCli <old-cli.dll>`
 checks that portable settings are protected and that an injected installer failure restores an existing installation.
 Run it with Axes closed and a current registered installation. It reuses the artifacts produced by the upgrade check.
+`./windows/installer/test-recovery-timeout.ps1` independently checks successful, failed and stalled recovery using
+harmless installer fixtures. It verifies process-tree termination and temporary credential cleanup on every path.
 
 `./windows/installer/test.ps1` checks per-user installation, startup selection, updating a running instance,
 aborting removal when cleanup cannot run, and uninstalling without changing retained files/settings. Run it in a
