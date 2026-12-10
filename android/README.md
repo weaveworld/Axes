@@ -55,6 +55,9 @@ editor journals and pending uploads. Install with `adb install -r`; uninstalling
 On Windows, run `./create-signing-key.ps1` once with `JAVA_HOME` pointing at the Java 25 JDK. It creates a persistent
 key under `%LOCALAPPDATA%/Axes/Signing` and a gitignored `signing.properties`. Back up both securely. The script
 refuses to overwrite an existing key. You can instead copy `signing.properties.example` and supply an existing key.
+The password is saved and protected before key generation. Failed creation removes the new key before removing
+its password record, so a failed cleanup leaves the credentials available. `./test-signing-key.ps1` checks write
+failures, partial key generation, failures after generation and successful retries using isolated test keys.
 Build with `./build.ps1 -Release` to produce `artifacts/Axes-android.apk` and its SHA-256 checksum. Release builds
 require a configured key and never fall back to debug signing. Do not commit the key or its passwords.
 

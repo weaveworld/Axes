@@ -26,6 +26,9 @@ var installDirectory = existing?.GetValue("InstallLocation") as string ?? Path.C
 using var startup = Registry.CurrentUser.OpenSubKey(startupKey);
 var startupSelected = startup?.GetValue("Axes") is string;
 var normalBefore = File.Exists(DesktopSettings.Filename) ? File.ReadAllBytes(DesktopSettings.Filename) : null;
+if (!installed && DesktopSettings.Load().Connections.Any(p => p.UseCloudFiles))
+    throw new InvalidOperationException("Portable Cloud Files connections exist. Run this check in an isolated Windows profile.");
+var restoreInstallation = false;
 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
 var id = Guid.NewGuid();
 Process? running = null;
@@ -73,11 +76,19 @@ try
             "/LOG=" + Path.Combine(root, pass + ".log") }) setup.ArgumentList.Add(argument);
         if (pass == 0)
         {
+            // Even a partially failed installation may have replaced the current program files.
+            restoreInstallation = installed;
             setup.ArgumentList.Add("/DIR=" + installDirectory);
             setup.ArgumentList.Add(startupSelected ? "/TASKS=startup" : "/TASKS=");
         }
         using var process = Process.Start(setup)!;
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(3));
+        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(3)); }
+        catch (TimeoutException)
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+            throw;
+        }
         if (process.ExitCode != 0) throw new Exception("Installer failed.");
         if (pass == 1)
         {
@@ -89,6 +100,7 @@ try
             using var updatedStartup = Registry.CurrentUser.OpenSubKey(startupKey);
             if ((updatedStartup?.GetValue("Axes") is string) != startupSelected)
                 throw new Exception("Upgrade reset the startup preference.");
+            restoreInstallation = false;
         }
         var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var argument in new[] { "--background", "--settings", settings }) start.ArgumentList.Add(argument);
@@ -126,18 +138,37 @@ try
 }
 finally
 {
-    if (running is not null)
+    try
     {
-        using var shutdown = Process.Start(new ProcessStartInfo(Path.Combine(installDirectory, "Axes.exe"), "--shutdown")
-            { UseShellExecute = false, CreateNoWindow = true });
-        if (shutdown is not null) await shutdown.WaitForExitAsync();
-        running.Dispose();
+        if (running is not null)
+        {
+            using var shutdown = Process.Start(new ProcessStartInfo(Path.Combine(installDirectory, "Axes.exe"), "--shutdown")
+                { UseShellExecute = false, CreateNoWindow = true });
+            if (shutdown is not null) await shutdown.WaitForExitAsync();
+            running.Dispose();
+        }
     }
-    WindowsCredentials.Delete(id);
-    if (!installed && File.Exists(Path.Combine(installDirectory, "unins000.exe")))
+    finally
     {
-        using var remove = Process.Start(new ProcessStartInfo(Path.Combine(installDirectory, "unins000.exe"),
-            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART") { UseShellExecute = false, CreateNoWindow = true })!;
-        await remove.WaitForExitAsync();
+        if (restoreInstallation)
+        {
+            var recovery = new ProcessStartInfo(Path.GetFullPath(args[1])) { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var argument in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                "/DIR=" + installDirectory, startupSelected ? "/TASKS=startup" : "/TASKS=",
+                "/LOG=" + Path.Combine(root, "restore.log") }) recovery.ArgumentList.Add(argument);
+            using var process = Process.Start(recovery)!;
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(3));
+            if (process.ExitCode != 0 || FileVersionInfo.GetVersionInfo(Path.Combine(installDirectory, "Axes.exe")).FileVersion !=
+                FileVersionInfo.GetVersionInfo(typeof(DesktopSettings).Assembly.Location).FileVersion)
+                throw new Exception("Could not restore the current installation. Run the current installer before using Axes.");
+            Console.WriteLine("PASS: restored the current installation after the failed upgrade check");
+        }
+        WindowsCredentials.Delete(id);
+        if (!installed && File.Exists(Path.Combine(installDirectory, "unins000.exe")))
+        {
+            using var remove = Process.Start(new ProcessStartInfo(Path.Combine(installDirectory, "unins000.exe"),
+                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART") { UseShellExecute = false, CreateNoWindow = true })!;
+            await remove.WaitForExitAsync();
+        }
     }
 }
