@@ -62,10 +62,16 @@ Build with `./build.ps1 -Release` to produce `artifacts/Axes-android.apk` and it
 require a configured key and never fall back to debug signing. Do not commit the key or its passwords.
 
 For GitHub Actions, configure `AXES_ANDROID_KEYSTORE_BASE64` with the base64-encoded keystore and the secrets
-`AXES_ANDROID_STORE_PASSWORD`, `AXES_ANDROID_KEY_ALIAS` and `AXES_ANDROID_KEY_PASSWORD`. Manually run the Android
-workflow with **signed_release** enabled. The keystore is decoded into a temporary file and removed after building.
+`AXES_ANDROID_STORE_PASSWORD`, `AXES_ANDROID_KEY_ALIAS` and `AXES_ANDROID_KEY_PASSWORD`. Pushing an `@*` version tag
+runs the **Release** workflow, which builds both ports and publishes the signed APK and Windows installer with
+their checksums after both builds pass. The APK asset is named `Axes-Android-<version>.apk`.
+To add missing assets to an existing release, manually run **Release** with **release_tag** set to that tag.
+Existing assets are kept. The keystore is decoded into a temporary file and removed after building.
 Local builds can also use `AXES_ANDROID_KEYSTORE`, `AXES_ANDROID_STORE_PASSWORD`, `AXES_ANDROID_KEY_ALIAS` and
 `AXES_ANDROID_KEY_PASSWORD` environment variables instead of `signing.properties`.
+
+The **Android** workflow builds the development APK for branches and pull requests. Both workflows use
+`android-actions/setup-android@v4`, which supports the GitHub runner's Node.js 24 runtime.
 
 An existing debug APK has a different signing identity and cannot directly update to a newly generated release key.
 Keep using the original key when preserving an existing installation. The upgrade test re-signs only its old test
