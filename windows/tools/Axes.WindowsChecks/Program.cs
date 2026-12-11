@@ -195,6 +195,36 @@ try
     checks.Add("conflict copies and renames keep their own remote identities");
     Console.WriteLine("PASS: " + checks[^1]);
 
+    var longDirectory = "long-path";
+    foreach (var segment in new[] { new string('a', 90), new string('b', 90), new string('c', 50) })
+    {
+        await remote.CreateDirectoryAsync(longDirectory, default);
+        longDirectory += "/" + segment;
+    }
+    await remote.CreateDirectoryAsync(longDirectory, default);
+    var longPath = longDirectory + "/report.txt";
+    var longFilename = Path.Combine(root, longPath.Replace('/', Path.DirectorySeparatorChar));
+    using (var response = await http.PutAsync(new Uri(endpoint, longPath), new StringContent("long path base")))
+        response.EnsureSuccessStatusCode();
+    if (longFilename.Length <= 260 || (await engine.SyncOnceAsync()).Failed != 0 ||
+        !provider.Inspect(longFilename).IsPlaceholder ||
+        await Task.Run(() => File.ReadAllText(longFilename)).WaitAsync(TimeSpan.FromSeconds(30)) != "long path base")
+        throw new Exception("A long path was not recognized and hydrated as a cloud placeholder.");
+    File.WriteAllText(longFilename, "long path local edit");
+    using (var response = await http.PutAsync(new Uri(endpoint, longPath), new StringContent("long path remote edit")))
+        response.EnsureSuccessStatusCode();
+    var longResult = await engine.SyncOnceAsync();
+    var longConflict = Path.Combine(Path.GetDirectoryName(longFilename)!, "report.conflict.txt");
+    if (longResult.Failed != 0 || longResult.Conflicts != 1 ||
+        File.ReadAllText(longFilename) != "long path remote edit" ||
+        File.ReadAllText(longConflict) != "long path local edit" || (await engine.SyncOnceAsync()).Failed != 0)
+        throw new Exception("A long-path conflict did not preserve and synchronize both versions.");
+    provider.FreeSpace(longConflict);
+    if (await Task.Run(() => File.ReadAllText(longConflict)).WaitAsync(TimeSpan.FromSeconds(30)) != "long path local edit")
+        throw new Exception("The long-path conflict did not hydrate its own remote content.");
+    checks.Add("long paths retain cloud identities, hydrate and synchronize short conflict copies");
+    Console.WriteLine("PASS: " + checks[^1]);
+
     using (var response = await http.PutAsync(new Uri(endpoint, "on-demand.txt"), new StringContent("remote edit")))
         response.EnsureSuccessStatusCode();
     if ((await engine.SyncOnceAsync()).Failed != 0 || File.ReadAllText(filename) != "remote edit")

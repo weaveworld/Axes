@@ -139,7 +139,8 @@ location when running an unpacked build. The installer provides a stable locatio
    Detected changes trigger a full walk before reconciliation. Startup and **Sync now** always check the whole tree.
    Metadata caches from earlier builds are refreshed once; file baselines and queued transfers are retained.
 3. When both sides edit a file differently, the remote version occupies the original path. The current local version
-   is copied beside it as `name (conflict <unique-id>).ext` and is uploaded on the next pass.
+   is copied beside it as `name.conflict.ext` and is uploaded on the next pass. Existing conflict copies are kept,
+   using `name.conflict.2.ext`, `name.conflict.3.ext`, etc. Further conflicts reuse this short naming pattern.
 4. An edit wins against a concurrent deletion: a local edit recreates a remotely deleted file, and a remote edit
    restores a locally deleted file. A changed ETag between listing and mutation causes a retry instead of an overwrite.
 5. Remote changes that replace or remove ordinary local content retain the previous bytes in
@@ -170,8 +171,10 @@ location when running an unpacked build. The installer provides a stable locatio
    token. Servers must enforce the lock and the If header. If locking is unavailable, Axes leaves the folder
    on the server and reports the error. Timestamp preservation, directory metadata, ACLs, case-only renames and
    alternative authentication methods are outside this stage.
-4. Symbolic links/junctions, Windows-incompatible remote names, case-colliding remote paths and file/directory
-   type conflicts stop the affected pass instead of guessing how to map them.
+4. Symbolic links and junctions inside the sync folder are skipped, including their children. Existing remote copies,
+   baselines and pending operations for those paths are retained. Cloud Files placeholders synchronize normally,
+   including paths longer than 260 characters. Windows-incompatible remote names, case-colliding remote paths and
+   file/directory type conflicts stop the affected pass instead of guessing how to map them.
 5. Transfer snapshots and recovery copies need local disk space. There is no automatic cache quota or recovery cleanup.
    The desktop queues locked files and retries temporary failures after 2, 4 and 8 seconds, unless a normal
    sync checks them sooner. An unreadable file does not stop unrelated transfers or deletions.
@@ -249,7 +252,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.3.20261210-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.3.20261211-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -265,13 +268,13 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Release workflow can be run manually to produce downloadable build artifacts. Pushing a version tag matching
-the shared version (for example `@1.3.20261210`) builds/tests both ports and attaches the Windows installer, signed
+the shared version (for example `@1.3.20261211`) builds/tests both ports and attaches the Windows installer, signed
 Android APK and their checksums to a GitHub Release after both builds pass. Configure the Android signing secrets
 as described in `android/README.md`. The Windows installer is unsigned; Windows code signing requires a separately
 configured signing identity. To add missing assets to an existing release, run Release with `release_tag` set to
 its tag. Existing assets are kept.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1210`.
+so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1211`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
 Upgrades reuse the stable `AppId=Axes`, previous installation directory and startup preference. Setup stops Axes

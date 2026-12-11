@@ -111,7 +111,9 @@ document provider. Its address is passed as a runtime instrumentation argument, 
    A damaged upload can be recovered from a matching cache copy. HTTP 202 leaves the edit pending.
    An offline download failure is recorded per file and other pinned files continue downloading.
 4. Replacements, deletes and renames require strong ETags. New uploads use `If-None-Match: *`. A stale
-   upload preserves the local edit as a separate, pinned conflict file. A lost upload response is resolved
+   upload preserves the local edit as a separate, pinned `name.conflict.ext` file and synchronizes it.
+   Existing copies are retained with numbered names such as `name.conflict.2.ext`. Repeated conflicts keep
+   the same short naming pattern. A lost upload response is resolved
    by comparing content hashes before retrying. Failed destructive operations remain visible in Activity.
    File actions can discard pending changes explicitly. A rename rejected with HTTP 502 retries with a path-only
    destination, retaining the original ETag and overwrite protections. Updating a connection can replace expired

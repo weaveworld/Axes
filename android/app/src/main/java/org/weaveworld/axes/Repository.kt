@@ -520,9 +520,18 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                             actual == null -> tag = client.upload(operation.path, payload, null)
                             remoteHash == operation.baseHash && tag != null -> tag = client.upload(operation.path, payload, tag)
                             else -> {
-                                val dot = document.name.lastIndexOf('.').takeIf { it > 0 } ?: document.name.length
-                                val name = document.name.take(dot) + " (conflict ${System.currentTimeMillis()})" + document.name.drop(dot)
-                                val path = if (document.parent.isEmpty()) name else "${document.parent}/$name"
+                                val original = document.name.replace(Regex(
+                                    "(?: \\(conflict (?:[0-9a-f]{32}|\\d+)\\))+(?=\\.[^.]+$|$)|(?:\\.conflict(?:\\.\\d+)?)+(?=\\.[^.]+$|$)",
+                                    RegexOption.IGNORE_CASE), "")
+                                val dot = original.lastIndexOf('.').takeIf { it > 0 } ?: original.length
+                                var index = 1
+                                var name: String
+                                var path: String
+                                do {
+                                    name = original.take(dot) + ".conflict" + (if (index == 1) "" else ".$index") + original.drop(dot)
+                                    path = if (document.parent.isEmpty()) name else "${document.parent}/$name"
+                                    index++
+                                } while (dao.documentAt(document.connectionId, path) != null || client.stat(path) != null)
                                 val conflict = Document(UUID.randomUUID().toString(), document.connectionId, path, false, remote = false, pinned = true)
                                 db.runInTransaction {
                                     stage(conflict, payload, null, null)

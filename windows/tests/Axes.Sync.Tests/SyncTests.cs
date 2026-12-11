@@ -820,10 +820,112 @@ public sealed class SyncTests : IAsyncLifetime
         Assert.Equal(1, (await engine.SyncOnceAsync()).Conflicts);
         Assert.Equal("remote edit", File.ReadAllText(Path.Combine(localFolder, "report.txt")));
         var conflict = Assert.Single(Directory.GetFiles(localFolder, "*conflict*"));
+        Assert.Equal("report.conflict.txt", Path.GetFileName(conflict));
         Assert.Equal("local edit", File.ReadAllText(conflict));
         Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
         Assert.Equal("local edit", server.Files[Path.GetFileName(conflict)].Content);
         Assert.Equal("remote edit", server.Files["report.txt"].Content);
+    }
+
+    [Theory]
+    [InlineData("report.txt", "report.conflict.3.txt")]
+    [InlineData("report.conflict.txt", "report.conflict.3.txt")]
+    [InlineData("report.conflict.2.txt", "report.conflict.3.txt")]
+    [InlineData("report (conflict ccc646e5e52b4a4e84d869502b021e9b) (conflict b707bb25e9ca461fadf6873b69d2fe92).txt",
+        "report.conflict.3.txt")]
+    [InlineData("report", "report.conflict.3")]
+    [InlineData("report.conflict", "report.conflict.3")]
+    public async Task ConflictNamesStayShortAndPreserveExistingCopies(string name, string expected)
+    {
+        var extension = name.Contains(".txt", StringComparison.Ordinal) ? ".txt" : "";
+        File.WriteAllText(Path.Combine(localFolder, "report.conflict" + extension), "older local copy");
+        server.Files["report.conflict.2" + extension] = new ServerFile(
+            name == "report.conflict.2" + extension ? "base" : "older remote copy");
+        File.WriteAllText(Path.Combine(localFolder, name), "base");
+        await engine.SyncOnceAsync();
+        File.WriteAllText(Path.Combine(localFolder, name), "local edit");
+        server.Files[name] = new ServerFile("remote edit");
+
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Conflicts);
+        Assert.Equal("local edit", File.ReadAllText(Path.Combine(localFolder, expected)));
+        Assert.Equal("remote edit", File.ReadAllText(Path.Combine(localFolder, name)));
+        await engine.SyncOnceAsync();
+        Assert.Equal("local edit", server.Files[expected].Content);
+        if (name != "report.conflict.2" + extension)
+            Assert.Equal("older remote copy", server.Files["report.conflict.2" + extension].Content);
+        if (name != "report.conflict" + extension)
+            Assert.Equal("older local copy", server.Files["report.conflict" + extension].Content);
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task JunctionsAreSkippedWithoutDeletingTrackedFiles(bool tracked, bool incremental, bool queued)
+    {
+        var folder = Path.Combine(localFolder, "redirect");
+        var outside = Directory.CreateDirectory(Path.Combine(sandbox, "outside"));
+        File.WriteAllText(Path.Combine(outside.FullName, "external.txt"), "leave alone");
+        if (tracked)
+        {
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "tracked.txt"), "baseline");
+            await engine.SyncOnceAsync();
+            if (queued)
+            {
+                File.WriteAllText(Path.Combine(folder, "tracked.txt"), "pending edit");
+                server.FailListing = true;
+                await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
+                server.FailListing = false;
+            }
+            Directory.Delete(folder, true);
+        }
+        var start = new ProcessStartInfo("cmd.exe")
+            { RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        foreach (var argument in new[] { "/c", "mklink", "/J", folder, outside.FullName })
+            start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, await process.StandardOutput.ReadToEndAsync() +
+            await process.StandardError.ReadToEndAsync());
+        try
+        {
+            server.Files["redirect/remote.txt"] = new ServerFile("leave remote alone");
+            server.Directories["redirect"] = 0;
+            File.WriteAllText(Path.Combine(localFolder, "independent.txt"), "synchronize me");
+            var changes = incremental ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "redirect/tracked.txt", "redirect/remote.txt", "independent.txt" } : null;
+            Assert.Equal(1, (await engine.SyncOnceAsync(changes: changes)).Uploaded);
+            Assert.Equal("synchronize me", server.Files["independent.txt"].Content);
+            Assert.False(File.Exists(Path.Combine(outside.FullName, "remote.txt")));
+            Assert.False(server.Files.ContainsKey("redirect/external.txt"));
+            if (tracked)
+            {
+                Assert.Equal("baseline", server.Files["redirect/tracked.txt"].Content);
+                Assert.Contains("redirect/tracked.txt", engine.State.ReadFiles().Keys);
+                if (queued)
+                    Assert.Equal("pending edit", File.ReadAllText(engine.State.ReadPending()["redirect/tracked.txt"].Payload!));
+                else
+                    Assert.DoesNotContain("redirect/tracked.txt", engine.State.ReadPending().Keys);
+            }
+            Assert.Equal("leave alone", File.ReadAllText(Path.Combine(outside.FullName, "external.txt")));
+            Assert.Equal(0, (await engine.SyncOnceAsync()).Failed);
+        }
+        finally { Directory.Delete(folder); }
+        if (queued)
+        {
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "tracked.txt"), "pending edit");
+            engine.Dispose();
+            engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+            Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+            Assert.Equal("pending edit", server.Files["redirect/tracked.txt"].Content);
+            Assert.Empty(engine.State.ReadPending());
+        }
     }
 
     [Theory]
