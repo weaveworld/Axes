@@ -111,7 +111,10 @@ public sealed class SyncEngine : IDisposable
         if (!OperatingSystem.IsWindows())
             return null;
         // A metadata-only handle can identify an exclusively locked NTFS file without hydrating a placeholder.
-        using var handle = CreateFileW(GetLocalPath(path), 0, FileShare.ReadWrite | FileShare.Delete,
+        var filename = GetLocalPath(path);
+        using var handle = CreateFileW(filename.StartsWith(@"\\?\", StringComparison.Ordinal) ? filename :
+            filename.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + filename[2..] : @"\\?\" + filename,
+            0, FileShare.ReadWrite | FileShare.Delete,
             IntPtr.Zero, FileMode.Open, 0x00200000 /* FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
         return !handle.IsInvalid && GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out var info,
             Marshal.SizeOf<FileIdInfo>()) ? $"{info.Volume:X}:{info.Id:N}" : null;
@@ -148,6 +151,8 @@ public sealed class SyncEngine : IDisposable
         try
         {
             SyncState.CheckStorage(StateDirectory);
+            var excluded = this.excluded;
+            var skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // A watcher pass visits changed subtrees and the chain of folders leading to each one.
             var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (changes is not null)
@@ -187,7 +192,10 @@ public sealed class SyncEngine : IDisposable
                     var attributes = File.GetAttributes(filename);
                     var cloudInfo = cloud?.Inspect(filename) ?? default;
                     if ((attributes & FileAttributes.ReparsePoint) != 0 && !cloudInfo.IsPlaceholder)
-                        throw new IOException($"Symbolic links and junctions are not synchronized: {path}");
+                    {
+                        skipped.Add(path);
+                        continue;
+                    }
                     if ((attributes & FileAttributes.Directory) != 0)
                     {
                         if (!localDirectories.Add(path))
@@ -216,6 +224,11 @@ public sealed class SyncEngine : IDisposable
                         DeferFile(path, error);
                     }
                 }
+
+            // A skipped link is an exclusion, not a local deletion. Keep its remote files and pending work intact.
+            if (skipped.Count != 0)
+                excluded = new Regex(excluded + "|^(?:" + string.Join('|', skipped.Order(StringComparer.OrdinalIgnoreCase)
+                    .Select(Regex.Escape)) + ")(?:/|$)", excluded.Options);
 
             // Windows also reports our own downloads, placeholder creation and deletions.
             // Compare against the committed baseline before scheduling any DAV requests for those events.
@@ -347,7 +360,7 @@ public sealed class SyncEngine : IDisposable
                 .Concat(remoteEntries.Values.Where(e => !e.IsDirectory &&
                     pending.GetValueOrDefault(e.Path) is not { Kind: "DeleteRemote", Hash: not null } &&
                     (!files.TryGetValue(e.Path, out var old) || old.ETag != e.ETag)).Select(e => e.Path));
-            foreach (var path in edits.Concat(allDirectories.Reverse().Where(keep.Contains)))
+            foreach (var path in edits.Concat(skipped).Concat(allDirectories.Reverse().Where(keep.Contains)))
             {
                 var slash = path.LastIndexOf('/');
                 if (slash >= 0)
@@ -522,12 +535,26 @@ public sealed class SyncEngine : IDisposable
                                 if (Convert.ToHexString(await SHA256.HashDataAsync(old, cancellationToken)) !=
                                     previousHash)
                                 {
-                                    var conflict = Path.Combine(Path.GetDirectoryName(filename)!,
-                                        Path.GetFileNameWithoutExtension(filename) + " (conflict " +
-                                        Guid.NewGuid().ToString("N") + ")" + Path.GetExtension(filename));
-                                    File.Copy(backup, conflict);
-                                    conflicts++;
-                                    log?.Invoke($"Conflict preserved: {Path.GetRelativePath(LocalFolder, conflict)}");
+                                    var original = Regex.Replace(Path.GetFileName(filename),
+                                        @"(?: \(conflict (?:[0-9a-f]{32}|\d+)\))+(?=\.[^.]+$|$)|(?:\.conflict(?:\.\d+)?)+(?=\.[^.]+$|$)",
+                                        "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                                    for (var index = 1; ; index++)
+                                    {
+                                        var conflict = Path.Combine(Path.GetDirectoryName(filename)!,
+                                            Path.GetFileNameWithoutExtension(original) + ".conflict" +
+                                            (index == 1 ? "" : "." + index) + Path.GetExtension(original));
+                                        if (remoteEntries.ContainsKey(Path.GetRelativePath(LocalFolder, conflict)
+                                            .Replace('\\', '/')) || File.Exists(conflict) || Directory.Exists(conflict))
+                                            continue;
+                                        try { File.Copy(backup, conflict); }
+                                        catch (IOException) when (File.Exists(conflict) || Directory.Exists(conflict))
+                                        {
+                                            continue;
+                                        }
+                                        conflicts++;
+                                        log?.Invoke($"Conflict preserved: {Path.GetRelativePath(LocalFolder, conflict)}");
+                                        break;
+                                    }
                                 }
                             }
                             else

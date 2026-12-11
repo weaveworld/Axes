@@ -422,8 +422,52 @@ class RepositoryTest {
         files["note.txt"] = "remote edit" to "\"changed\""
         repository.sync(); repository.sync()
         assertEquals("remote edit", files["note.txt"]!!.first)
-        assertTrue(files.entries.any { it.key.contains("conflict") && it.value.first == "local edit" })
+        assertEquals("local edit", files["note.conflict.txt"]!!.first)
+        assertTrue(database.dao().documentAt(connectionId, "note.conflict.txt")!!.pinned)
         assertEquals("remote edit", repository.cachedFile(document.id).readText())
+    }
+
+    @Test fun repeatedConflictsKeepShortNamesAndPreserveLocalAndRemoteCopies() = runBlocking(Dispatchers.IO) {
+        files["note.conflict.txt"] = "base" to "\"base\""
+        files["note.conflict.2.txt"] = "older remote copy" to "\"older\""
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "note.conflict.txt")!!
+        val edit = repository.beginEdit(document.id, false)
+        edit.file.writeText("local edit"); repository.finishEdit(edit)
+        val source = File(context.filesDir, "older-copy").apply { writeText("older local copy") }
+        repository.importFile(connectionId, "", "note.conflict.3.txt", source)
+        files[document.path] = "remote edit" to "\"changed\""
+        assertTrue(repository.sync()); assertTrue(repository.sync())
+        assertEquals("remote edit", files[document.path]!!.first)
+        assertEquals("older remote copy", files["note.conflict.2.txt"]!!.first)
+        assertEquals("older local copy", files["note.conflict.3.txt"]!!.first)
+        assertEquals("local edit", files["note.conflict.4.txt"]!!.first)
+        val copy = database.dao().documentAt(connectionId, "note.conflict.4.txt")!!
+        val nextEdit = repository.beginEdit(copy.id, false)
+        nextEdit.file.writeText("another local edit"); repository.finishEdit(nextEdit)
+        files[copy.path] = "another remote edit" to "\"changed-again\""
+        assertTrue(repository.sync()); assertTrue(repository.sync())
+        assertEquals("another remote edit", files[copy.path]!!.first)
+        assertEquals("another local edit", files["note.conflict.5.txt"]!!.first)
+        assertTrue(files.keys.none { it.contains("conflict.conflict") })
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun legacyConflictNamesUseTheSameShortPattern() = runBlocking(Dispatchers.IO) {
+        for (name in listOf("legacy (conflict 1234567890123).txt",
+            "legacy (conflict ccc646e5e52b4a4e84d869502b021e9b) (conflict b707bb25e9ca461fadf6873b69d2fe92).txt")) {
+            files[name] = "base" to "\"base\""
+            repository.refresh(connectionId, "")
+            val document = database.dao().documentAt(connectionId, name)!!
+            val edit = repository.beginEdit(document.id, false)
+            edit.file.writeText("local edit"); repository.finishEdit(edit)
+            files[name] = "remote edit" to "\"changed\""
+            assertTrue(repository.sync()); assertTrue(repository.sync())
+            assertEquals("remote edit", files[name]!!.first)
+        }
+        assertEquals("local edit", files["legacy.conflict.txt"]!!.first)
+        assertEquals("local edit", files["legacy.conflict.2.txt"]!!.first)
+        assertTrue(database.dao().operations(connectionId).isEmpty())
     }
 
     @Test fun restartRecoversConfirmedSaveAndPendingUpload() = runBlocking(Dispatchers.IO) {

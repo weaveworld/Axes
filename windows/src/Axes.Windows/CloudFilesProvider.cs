@@ -19,6 +19,7 @@ namespace Axes.Windows;
 public sealed class CloudFilesProvider : ICloudFiles, IDisposable
 {
     private readonly string root;
+    private readonly string nativeRoot;
     private readonly WebDavClient remote;
     private readonly string name;
     private readonly Action<string>? log;
@@ -67,6 +68,8 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
         CancellationToken lifetime = default)
     {
         this.root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        nativeRoot = this.root.StartsWith(@"\\?\", StringComparison.Ordinal) ? this.root :
+            this.root.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + this.root[2..] : @"\\?\" + this.root;
         this.remote = remote;
         this.name = name;
         this.log = log;
@@ -99,14 +102,17 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
         StorageProviderSyncRootManager.Register(info);
         var stateDirectory = Path.Combine(root, ".axes-sync");
         File.SetAttributes(stateDirectory, File.GetAttributes(stateDirectory) | FileAttributes.Hidden);
-        CfConnectSyncRoot(root, callbacks, IntPtr.Zero, 0, out connection).ThrowIfFailed();
+        CfConnectSyncRoot(nativeRoot, callbacks, IntPtr.Zero, 0, out connection).ThrowIfFailed();
         connected = true;
         log?.Invoke("Files on demand connected.");
     }
 
     public CloudFileInfo Inspect(string filename)
     {
-        using var search = FindFirstFile(filename, out var data);
+        filename = Path.GetFullPath(filename);
+        using var search = FindFirstFile(filename.StartsWith(@"\\?\", StringComparison.Ordinal) ? filename :
+            filename.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + filename[2..] : @"\\?\" + filename,
+            out var data);
         if (search.IsInvalid)
         {
             if (Marshal.GetLastWin32Error() is 2 or 3)
@@ -125,7 +131,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
     {
         if (file.Length is null || file.ETag is null || file.ETag.StartsWith("W/", StringComparison.Ordinal))
             return false;
-        var filename = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+        var filename = Path.Combine(nativeRoot, path.Replace('/', Path.DirectorySeparatorChar));
         var state = Inspect(filename);
         if (state.IsPinned || File.Exists(filename) && (!state.IsPlaceholder || !state.IsInSync))
             return false;
@@ -182,7 +188,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
 
     public void PublishDirectory(string path)
     {
-        var filename = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+        var filename = Path.Combine(nativeRoot, path.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(filename);
         if (Inspect(filename).IsPlaceholder)
             return;
@@ -204,7 +210,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
     {
         try
         {
-            var filename = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+            var filename = Path.Combine(nativeRoot, path.Replace('/', Path.DirectorySeparatorChar));
             var state = Inspect(filename);
             if (state.IsPlaceholder && state.IsInSync)
             {
@@ -273,7 +279,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
 
     public bool DeleteInSync(string path, string recoveryFilename)
     {
-        var filename = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+        var filename = Path.Combine(nativeRoot, path.Replace('/', Path.DirectorySeparatorChar));
         if (!Inspect(filename).IsPlaceholder)
             return false;
         var partial = Inspect(filename).IsPartial;
@@ -354,9 +360,10 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
             StringComparison.OrdinalIgnoreCase) && !Path.GetFullPath(filename).Equals(root,
                 StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Choose a file or folder inside this connection's local folder.");
+        var nativeFilename = nativeRoot + Path.GetFullPath(filename)[root.Length..];
         if (Directory.Exists(filename))
         {
-            CfOpenFileWithOplock(filename, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+            CfOpenFileWithOplock(nativeFilename, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS,
                 out var directory).ThrowIfFailed();
             using (directory)
                 CfSetPinState(directory, CF_PIN_STATE.CF_PIN_STATE_PINNED,
@@ -367,7 +374,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
                     KeepLocal(child);
             return;
         }
-        CfOpenFileWithOplock(filename, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+        CfOpenFileWithOplock(nativeFilename, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS,
             out var handle).ThrowIfFailed();
         using (handle)
         {
@@ -382,9 +389,10 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
             StringComparison.OrdinalIgnoreCase) && !Path.GetFullPath(filename).Equals(root,
                 StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Choose a file or folder inside this connection's local folder.");
+        var nativeFilename = nativeRoot + Path.GetFullPath(filename)[root.Length..];
         if (Directory.Exists(filename))
         {
-            CfOpenFileWithOplock(filename, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+            CfOpenFileWithOplock(nativeFilename, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS,
                 out var directory).ThrowIfFailed();
             using (directory)
                 CfSetPinState(directory, CF_PIN_STATE.CF_PIN_STATE_UNPINNED,
@@ -398,7 +406,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
         if (!Inspect(filename).IsInSync)
             throw new IOException("This file has local changes. Synchronize it before freeing space.");
         // WRITE_DAC allows changing the pin policy without read-data access and an unnecessary recall.
-        using (var handle = CreateFile(filename, (Kernel32.FileAccess)0x40000 |
+        using (var handle = CreateFile(nativeFilename, (Kernel32.FileAccess)0x40000 |
             Kernel32.FileAccess.FILE_WRITE_DATA | Kernel32.FileAccess.FILE_READ_ATTRIBUTES,
             System.IO.FileShare.None, null, FileMode.Open,
             FileFlagsAndAttributes.FILE_FLAG_OPEN_REPARSE_POINT, HFILE.NULL))
