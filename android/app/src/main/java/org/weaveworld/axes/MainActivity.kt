@@ -137,22 +137,11 @@ class MainActivity : ComponentActivity() {
             export = null
         }
         val open: (Document, Boolean) -> Unit = { document, edit -> run {
-            if (edit) {
-                repository.cachedFile(document.id)
-                val uri = DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
-                startActivity(Intent(Intent.ACTION_EDIT).setDataAndType(uri, mimeType(document))
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                    .apply { clipData = ClipData.newRawUri(document.name, uri) })
-            } else {
-                val file = repository.cachedFile(document.id)
-                val copy = withContext(Dispatchers.IO) {
-                    val folder = File(cacheDir, "exports/${UUID.randomUUID()}").apply { mkdirs() }
-                    file.copyTo(File(folder, document.name.replace('\\', '_')))
-                }
-                val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", copy)
-                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeType(document))
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            }
+            repository.cachedFile(document.id)
+            val uri = DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
+            startActivity(Intent(if (edit) Intent.ACTION_EDIT else Intent.ACTION_VIEW).setDataAndType(uri, mimeType(document))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (edit) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0))
+                .apply { clipData = ClipData.newRawUri(document.name, uri) })
         } }
 
         Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
@@ -332,6 +321,20 @@ class MainActivity : ComponentActivity() {
             if (!document.directory) {
                 ListItem(modifier = Modifier.clickable { selected = null; open(document, false) }, headlineContent = { Text("Open") }, leadingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) })
                 ListItem(modifier = Modifier.clickable { selected = null; open(document, true) }, headlineContent = { Text("Edit in another app") }, leadingContent = { Icon(Icons.Outlined.Edit, null) })
+            } else if (document.pinned) {
+                ListItem(modifier = Modifier.clickable { selected = null; run {
+                    require(withContext(Dispatchers.IO) {
+                        repository.dao.subtree(document.connectionId, document.path).all {
+                            if (it.directory) !it.remote || repository.dao.collection(it.connectionId, it.path) != null
+                            else it.cached
+                        }
+                    }) { "This folder is still downloading. Wait until its files are available offline." }
+                    val tree = DocumentsContract.buildTreeDocumentUri("$packageName.documents", document.id)
+                    val uri = DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                        .apply { clipData = ClipData.newRawUri(document.name, tree) })
+                } }, headlineContent = { Text("Open in Files") }, leadingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) })
             }
             ListItem(modifier = Modifier.clickable { selected = null; run { repository.pin(document.id, !document.pinned) } },
                 headlineContent = { Text(if (document.pinned) "Stop keeping offline" else "Keep available offline") }, leadingContent = { Icon(Icons.Outlined.OfflinePin, null) })

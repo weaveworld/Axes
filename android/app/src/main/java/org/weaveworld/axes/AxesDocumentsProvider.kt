@@ -109,6 +109,7 @@ class AxesDocumentsProvider : DocumentsProvider() {
                     AndroidDocument.FLAG_SUPPORTS_WRITE or AndroidDocument.FLAG_SUPPORTS_DELETE or AndroidDocument.FLAG_SUPPORTS_RENAME
                 AndroidDocument.COLUMN_SUMMARY -> when {
                     document.dirty -> "Waiting to upload"
+                    document.pinned && document.directory -> "Kept offline"
                     document.pinned && document.cached && !document.stale -> "Available offline"
                     document.pinned -> "Waiting for offline copy"
                     document.cached -> "Cached"
@@ -185,6 +186,24 @@ class AxesDocumentsProvider : DocumentsProvider() {
         else repository.dao.document(parentDocumentId)?.let {
             it.connectionId == document.connectionId && document.path.startsWith("${it.path}/")
         } ?: false
+    }
+
+    override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path = runBlocking(Dispatchers.IO) {
+        val document = repository.dao.document(childDocumentId)
+        val connectionId = if (childDocumentId.startsWith("root:")) childDocumentId.removePrefix("root:")
+            else document?.connectionId ?: throw FileNotFoundException()
+        if (repository.dao.connection(connectionId) == null) throw FileNotFoundException()
+        val ids = mutableListOf("root:$connectionId")
+        if (document != null) {
+            var path = ""
+            for (segment in document.path.split('/')) {
+                path = if (path.isEmpty()) segment else "$path/$segment"
+                ids.add(repository.dao.documentAt(connectionId, path)?.id ?: throw FileNotFoundException())
+            }
+        }
+        val offset = if (parentDocumentId == null) 0 else ids.indexOf(parentDocumentId)
+        if (offset < 0) throw FileNotFoundException()
+        DocumentsContract.Path(connectionId.takeIf { parentDocumentId == null }, ids.drop(offset))
     }
 
     companion object {

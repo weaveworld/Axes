@@ -149,6 +149,95 @@ class RepositoryTest {
         assertTrue(database.dao().operations(connectionId).isEmpty())
     }
 
+    @Test fun offlineFolderSupportsBrowsingAndSeekableReads() = runBlocking(Dispatchers.IO) {
+        val text = "0123456789".repeat(10_000)
+        files["movie.mp4"] = text to "\"base\""
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repo = app.repository
+        val cid = repo.addConnection("Offline movies", server.url("/").toString(), "", "")
+        repo.pause(cid)
+        val document = repo.dao.documentAt(cid, "movie.mp4")!!
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        var browser: android.app.Activity? = null
+        try {
+            repo.cachedFile(document.id)
+            val folder = Document(UUID.randomUUID().toString(), cid, "Movies", true)
+            repo.dao.put(folder)
+            repo.dao.put(repo.dao.document(document.id)!!.copy(path = "Movies/movie.mp4"))
+            repo.pin(folder.id, true)
+            failDownloads = true
+            val requestsBefore = server.requestCount
+            val authority = "${app.packageName}.documents"
+            val tree = android.provider.DocumentsContract.buildTreeDocumentUri(authority, folder.id)
+            val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder.id)
+            app.contentResolver.query(children, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)!!.use {
+                assertTrue(it.moveToFirst())
+                assertEquals(document.id, it.getString(0))
+                assertEquals("movie.mp4", it.getString(1))
+                assertFalse(it.moveToNext())
+            }
+            val uri = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, document.id)
+            val descriptor = app.contentResolver.openFileDescriptor(uri, "r")!!
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { stream ->
+                assertEquals(text.length.toLong(), descriptor.statSize)
+                stream.channel.position(45_678)
+                val buffer = java.nio.ByteBuffer.allocate(100)
+                assertEquals(100, stream.channel.read(buffer))
+                assertEquals(text.substring(45_678, 45_778), String(buffer.array(), Charsets.UTF_8))
+            }
+            assertTrue(repo.dao.document(document.id)!!.pinned)
+            assertEquals(requestsBefore, server.requestCount)
+            assertTrue(repo.dao.operations(cid).isEmpty())
+            val resolved = android.provider.DocumentsContract.findDocumentPath(app.contentResolver, uri)!!
+            assertNull(resolved.rootId)
+            assertEquals(listOf(folder.id, document.id), resolved.path)
+            val ui = instrumentation.uiAutomation
+            suspend fun find(label: String): android.view.accessibility.AccessibilityNodeInfo {
+                var target: android.view.accessibility.AccessibilityNodeInfo? = null
+                try { withTimeout(10_000) {
+                    while (target == null) {
+                        val nodes = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+                        ui.rootInActiveWindow?.let(nodes::addLast)
+                        while (nodes.isNotEmpty() && target == null) {
+                            val node = nodes.removeFirst()
+                            if (node.text?.contains(label) == true || node.contentDescription?.contains(label) == true)
+                                target = node
+                            else for (index in 0 until node.childCount) node.getChild(index)?.let(nodes::addLast)
+                        }
+                        if (target == null) kotlinx.coroutines.delay(100)
+                    }
+                } } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    throw AssertionError("Cannot find $label in ${ui.rootInActiveWindow?.packageName}", e)
+                }
+                return target!!
+            }
+            browser = instrumentation.startActivitySync(android.content.Intent(app, MainActivity::class.java).addFlags(
+                android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK))
+            for (label in listOf("File actions", "Open in Files")) {
+                var target: android.view.accessibility.AccessibilityNodeInfo? = find(label)
+                while (target?.isClickable == false) target = target?.parent
+                assertTrue("Cannot click $label", target?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+            }
+            find("This folder is still downloading")
+            repo.dao.put(CollectionState(cid, folder.path, null))
+            for (label in listOf("File actions", "Open in Files")) {
+                var target: android.view.accessibility.AccessibilityNodeInfo? = find(label)
+                while (target?.isClickable == false) target = target?.parent
+                assertTrue("Cannot click $label", target?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+            }
+            withTimeout(10_000) {
+                while (ui.rootInActiveWindow?.let {
+                    it.packageName != app.packageName && it.findAccessibilityNodeInfosByText("movie.mp4").isNotEmpty()
+                } != true) kotlinx.coroutines.delay(100)
+            }
+            assertEquals(requestsBefore, server.requestCount)
+        } finally {
+            instrumentation.runOnMainSync { browser?.finish() }
+            repo.removeConnection(cid)
+        }
+    }
+
     @Test fun staleReadOffline() = runBlocking(Dispatchers.IO) {
         files["note"] = "long original data" to "\"base\""
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication

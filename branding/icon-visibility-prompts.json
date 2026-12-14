@@ -1,6 +1,6 @@
 {
   "tool": "Built-in image_gen",
-  "purpose": "Dedicated Windows icons with improved contrast and fuller small-size footprints.",
+  "purpose": "Dedicated Windows and Android icons with improved contrast and guide geometry.",
   "assets": [
     {
       "id": "app",
@@ -11,6 +11,12 @@
       "id": "tray",
       "file": "axes-tray.png",
       "prompt": "Use case: precise-object-edit.\nAsset type: a highly visible 16–24 pixel Windows notification-area icon for Axes.\nInput image: the supplied Axes Earth logo is the REFERENCE and EDIT TARGET for the identity.\nRedesign its sparse tray rendering into a bold COMPACT GLOBE glyph optimized to remain obvious at 16 pixels. A solid, FULLY OPAQUE medium deep blue circular ocean disk approximately #246F9D, with clean simple WHITE land silhouettes: recognizable Americas on the left and Europe/Africa on the right, tilted clockwise to align with the polar axis. The disk is filled, not a hollow outline or a low-opacity silhouette. This combination must stand out against both white and dark gray taskbars.\nKeep only the essential Axes cue: a short bold tilted conceptual axis and one simple curved access-route arrow integrated closely with the disk. Use a few strong clean dashes and generous gaps; avoid thin lace-like linework, tiny islands or delicate coastline holes. The core globe must stay legible even when fine guides disappear. White marks through blue, blue negative-space cuts through white land as needed.\nCRITICAL FRAMING: Earth disk approximately 90–94% of the square canvas. Extremely small outer padding, only 2–3%. Keep all guide extensions and arrow close to the disk, within the canvas. No giant orbit or long projections that shrink the globe. At 16px the globe should be about 14px across, not 8px.\nActual transparency ONLY outside the icon; all blue/white interior shapes at 100% opacity. No grayscale translucent haze. One single isolated icon, no text, label, wordmark, number, shadow, gradients, checkerboard or mockup. Crisp simple flat geometric small-icon artwork."
+    },
+    {
+      "id": "android",
+      "file": "android/app/src/main/res/drawable-nodpi/axes_earth.png",
+      "purpose": "Transparent Android artwork with perpendicular polar and equatorial guides. The equatorial route was adjusted first, then the polar guide was refined with this final prompt.",
+      "prompt": "Use case: precise-object-edit. Make a very small precise geometric correction to this exact Axes Earth icon. This PNG is the edit target. Keep the entire globe, every coastline, all land/ocean colors, framing and the entire curved equatorial dashed route and its right arrow EXACTLY unchanged. Change ONLY the straight dashed polar guide: rotate it 3.2 degrees counterclockwise, toward vertical, around its crossing at pixel approximately (536,773) in the 1254x1254 image. The present polar guide leans 22.66 degrees clockwise from vertical; the corrected polar guide should lean 19.46 degrees clockwise from vertical. The equatorial curve's tangent is 19.46 degrees below horizontal at the crossing, so the two guides must then meet at exactly 90 degrees. For clarity, after this small rotation the northern white dash originally centered around (799,137) should be centered around (763,123), and the southern white dash originally centered around (377,1152) should be around (398,1160). Move all white and pale slate exterior polar dashes together onto one perfectly straight axis at that angle. Restore the original Earth colors where the old polar dashes were, without altering coastlines or geography. Retain the guide's thickness, dash spacing, rounded ends, pale white/slate palette and the established illustration identity. Do not rotate or distort the globe, and do not touch the equatorial route. Exactly one polar guide and one equatorial guide. Real alpha transparency outside all artwork, no opaque background, no white matte, no checkerboard, no halo, shadow, label or added decoration. Preserve original square dimensions."
     }
   ]
 }

@@ -12,6 +12,11 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
 4. Browse Axes connections in other apps through Android's Storage Access Framework (`DocumentsProvider`).
    Read descriptors resolve one file on the first size query or read. Writable descriptors queue edits on successful close.
    The provider reports the size of unsent edits even when the server still has an older version.
+   In Android's system file picker, open the navigation menu and select the Axes connection by its configured name.
+   Offline folders retain their original hierarchy there. **Open** gives a viewer read-only access to the cached file
+   without creating another copy. Downloads completed by **Keep available offline** remain accessible without a network.
+   A folder kept offline has an **Open in Files** action that opens a file manager at that folder. Wait for all
+   its folders and files to finish downloading before using it. Files stay in Axes' storage without another copy.
 5. Sync changes using RFC 6578 `sync-collection`, with token expiry recovery, pagination and a `PROPFIND`
    fallback, including servers that return HTML for unsupported REPORT requests. Incomplete listings fail
    before Room commits the collection's metadata snapshot and token together.
@@ -126,7 +131,9 @@ document provider. Its address is passed as a runtime instrumentation argument, 
 1. Folder renaming/deletion and whole-device folder mirroring are not implemented. The browser and Android
    document picker use an application-owned cache; Android does not expose a Windows-style local drive.
 2. One file can be edited by one external editor at a time. Editors must close their writable descriptor
-   to queue an upload. Share/Open hand out read-only temporary copies; use **Edit in another app** to save back.
+   to queue an upload. **Open** reads the existing cache; **Share** hands out a read-only temporary copy.
+   Use **Edit in another app** to save back. Apps with their own filesystem-only browser cannot see Axes' private
+   cache as a normal storage folder; they must open files through Android's document picker or Axes' **Open** action.
 3. Large transfers use WorkManager and can be deferred or interrupted by Android. Resumable HTTP uploads,
    foreground transfer notifications, certificate exceptions and non-Basic authentication are not implemented.
 4. The first UI uses the light theme. Physical devices, unusual DAV servers and long-running background behavior
