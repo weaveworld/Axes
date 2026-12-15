@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
         var discard by remember { mutableStateOf<Document?>(null) }
         var remove by remember { mutableStateOf<Connection?>(null) }
         var export by remember { mutableStateOf<Document?>(null) }
+        var offlineFolder by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
         val connection = connections.firstOrNull { it.id == connectionId }
@@ -136,12 +137,19 @@ class MainActivity : ComponentActivity() {
             }
             export = null
         }
+        val chooseOfflineFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) run {
+                repository.configureOfflineFolder(uri)
+                snackbar.showSnackbar("Offline files moved to the shared folder")
+            }
+        }
         val open: (Document, Boolean) -> Unit = { document, edit -> run {
-            repository.cachedFile(document.id)
-            val uri = DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
+            val cached = repository.cachedFile(document.id)
+            val uri = if (!edit && cached.uri.scheme == "content") cached.uri
+                else DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
             startActivity(Intent(if (edit) Intent.ACTION_EDIT else Intent.ACTION_VIEW).setDataAndType(uri, mimeType(document))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (edit) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0))
-                .apply { clipData = ClipData.newRawUri(document.name, uri) })
+                .apply { clipData = ClipData.newRawUri(document.name, uri); putExtra(Intent.EXTRA_TITLE, document.name) })
         } }
 
         Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
@@ -182,6 +190,7 @@ class MainActivity : ComponentActivity() {
                         Box {
                             IconButton(onClick = { connectionMenu = true }) { Icon(Icons.Outlined.MoreVert, "Connection settings") }
                             DropdownMenu(expanded = connectionMenu, onDismissRequest = { connectionMenu = false }) {
+                                DropdownMenuItem(text = { Text("Shared offline folder") }, onClick = { connectionMenu = false; offlineFolder = true })
                                 DropdownMenuItem(text = { Text("Edit connection") }, onClick = { connectionMenu = false; editConnection = connection })
                                 DropdownMenuItem(text = { Text(if (connection?.paused == true) "Resume sync" else "Pause sync") }, onClick = {
                                     connectionMenu = false; connection?.let { run { repository.pause(it.id) } }
@@ -235,6 +244,23 @@ class MainActivity : ComponentActivity() {
                             IconButton(onClick = { createFolder = true }) { Icon(Icons.Outlined.CreateNewFolder, "New folder") }
                             IconButton(onClick = { run { repository.refresh(connectionId, path) } }) { Icon(Icons.Outlined.Refresh, "Refresh folder") }
                         }
+                    }
+                    if (tab == 1) FilledTonalButton(onClick = {
+                        if (repository.offline.root == null) offlineFolder = true
+                        else {
+                            val id = connectionId
+                            run {
+                                val successful = repository.sync(id)
+                                val pending = withContext(Dispatchers.IO) { repository.dao.operations(id).isNotEmpty() }
+                                snackbar.showSnackbar(if (!successful) "Some changes could not synchronize. Check Activity."
+                                    else if (pending) "Offline changes queued for synchronization" else "Offline changes synchronized")
+                            }
+                        }
+                    }, enabled = busy == null && connection?.paused == false,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                        Icon(Icons.Outlined.CloudUpload, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sync offline changes")
                     }
                     OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                         placeholder = { Text("Filter files") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true,
@@ -329,8 +355,11 @@ class MainActivity : ComponentActivity() {
                             else it.cached
                         }
                     }) { "This folder is still downloading. Wait until its files are available offline." }
-                    val tree = DocumentsContract.buildTreeDocumentUri("$packageName.documents", document.id)
-                    val uri = DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
+                    val shared = withContext(Dispatchers.IO) { repository.offline.root?.let {
+                        repository.offline.folder(repository.dao.connection(document.connectionId)!!, document.path)
+                    } }
+                    val tree = repository.offline.root ?: DocumentsContract.buildTreeDocumentUri("$packageName.documents", document.id)
+                    val uri = shared ?: DocumentsContract.buildDocumentUri("$packageName.documents", document.id)
                     startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
                         .apply { clipData = ClipData.newRawUri(document.name, tree) })
@@ -354,6 +383,22 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(24.dp))
             }
         } }
+        if (offlineFolder) AlertDialog(onDismissRequest = { offlineFolder = false }, title = { Text("Shared offline folder") },
+            text = { Column { Text(if (repository.offline.root == null)
+                "Create or select Axes in Internal storage. Kept-offline files will move there, grouped by connection, and stay synchronized. In VLC, browse Internal storage → Axes and add a folder to favourites, or files to a playlist."
+                else "Offline folder: ${DocumentsContract.getTreeDocumentId(repository.offline.root!!)}. Files are grouped by connection. Browse this folder in VLC to add favourites and playlists. If access was revoked, select this same folder again.")
+                if (repository.offline.root != null) TextButton(onClick = { run {
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(DocumentsContract.buildDocumentUriUsingTree(
+                        repository.offline.root!!, DocumentsContract.getTreeDocumentId(repository.offline.root!!)), DocumentsContract.Document.MIME_TYPE_DIR)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION))
+                } }) { Text("Open folder") }
+            } },
+            confirmButton = { TextButton(onClick = {
+                offlineFolder = false
+                chooseOfflineFolder.launch(repository.offline.root ?: DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:Axes"))
+            }) { Text(if (repository.offline.root == null) "Choose folder" else "Restore access") } },
+            dismissButton = { TextButton(onClick = { offlineFolder = false }) { Text("Close") } })
     }
 }
 

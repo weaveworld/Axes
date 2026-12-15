@@ -16,7 +16,19 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
    Offline folders retain their original hierarchy there. **Open** gives a viewer read-only access to the cached file
    without creating another copy. Downloads completed by **Keep available offline** remain accessible without a network.
    A folder kept offline has an **Open in Files** action that opens a file manager at that folder. Wait for all
-   its folders and files to finish downloading before using it. Files stay in Axes' storage without another copy.
+   its folders and files to finish downloading before using it.
+   In **Connection settings → Shared offline folder → Choose folder**, create/select **Internal storage/Axes**.
+   The one-time Android folder grant persists across restarts. Existing kept-offline files move there without
+   re-downloading, including unsent edits; new offline downloads go there too. Original filenames and folders are
+   preserved beneath a stable connection folder, such as `Axes/My server (a1b2c3d4)/Movies/video.mp4`.
+   Open VLC's **Browse → Internal memory → Axes**, favourite a folder, or add files to a playlist there.
+   Those saved locations survive Axes/VLC restarts, device reboots and remote content updates. Opening an individual
+   file through Android's document handoff may still show VLC's `fd://` handle; browse the shared folder to save locations.
+   Use **Offline → Sync offline changes** after copying files or folders into a connection's shared folder.
+   It imports additions, queues edits and runs normal two-way synchronization. Empty and nested folders are included.
+   The scan stays within the selected connection; resume a paused connection first. Uploads and conflicts use the
+   durable transfer queue, including a background follow-up pass for newly created conflict copies.
+   Missing local files never request server deletion; pinned files download again.
 5. Sync changes using RFC 6578 `sync-collection`, with token expiry recovery, pagination and a `PROPFIND`
    fallback, including servers that return HTML for unsupported REPORT requests. Incomplete listings fail
    before Room commits the collection's metadata snapshot and token together.
@@ -95,6 +107,15 @@ pagination and fallback. Android tests exercise Room persistence, Keystore, cach
 conflicts and interrupted editor recovery.
 They also check HTTP connection reuse, literal case-sensitive folder names, cached reads and Pause during
 blocked transfers, and newer edits queued between sync steps.
+After selecting a shared folder on a disposable device, run `RepositoryTest#sharedOfflineMigrationAndSynchronization`
+with instrumentation argument `sharedOfflineTree=content://com.android.externalstorage.documents/tree/primary%3AAxes`.
+It checks migration without network requests, pending uploads, remote updates at the same URI, shared edits, interrupted
+writes and safe cache removal. `SharedOfflineTest` accepts `sharedOfflinePhase=seed`, `update`, then `offline` across
+separate instrumentation runs. After `seed`, select the folder in Axes and save the generated connection folder as a
+VLC favourite and `Sound.wav` in a playlist. `update` changes the server bytes and resumes the pending upload. Reboot
+the device, run `offline`, then reopen the VLC favourite and playlist and check playback with the fixture server stopped.
+`OfflineChangesTest` uses the same folder-grant argument to check nested/empty folder imports, Unicode names,
+two-way updates, connection scope, missing cache safety, server conflicts, interrupted imports and the Offline-tab button.
 
 For live checks, put an **anonymous test server's** folder URL in `AXES_DEV_FOLDER_URL` in the root `.env`,
 start an emulator/device that can reach it, and run `./build.ps1 -Live`. The test creates a uniquely named
@@ -104,8 +125,17 @@ document provider. Its address is passed as a runtime instrumentation argument, 
 ## Storage and conflict behavior
 
 1. Room stores connections, collection tokens, remote metadata and explicit transfer operations. DAV names
-   are case-sensitive; opaque local IDs keep remote names independent of Android filesystem paths.
-2. `files/content` holds cached bytes. Eviction removes bytes and cache flags only. Remote deletion is an
+   are case-sensitive; private cache files use opaque IDs. Shared files use their original names, and a short
+   connection ID separates accounts with the same display name. Changing a connection name keeps its folder stable.
+2. `files/content` holds transient cached bytes and complete staging copies. After shared storage is configured,
+   pinned bytes move to the chosen folder; the private copy is removed only after the shared write is verified.
+   Private `offline.json` records owned file URIs and checksums, with a write journal for restart recovery.
+   Edits to tracked shared files queue conditional uploads before remote synchronization; remote updates overwrite
+   the same shared document so saved VLC paths remain stable. New files are imported only by **Sync offline changes**
+   within the selected connection's folder; ordinary background synchronization does not import untracked additions.
+   Importing adopts the existing shared file and stores an immutable upload snapshot before transferring it.
+   Removing a shared file manually does not delete it on DAV; a pinned file downloads again on synchronization.
+   Eviction removes bytes and cache flags only. Remote deletion is an
    explicit queued operation, never an inference from a missing cache file. Remote deletion releases unused
    names. If a deleted file reappears, its retained local bytes remain accessible under a separate name.
 3. `files/pending` holds immutable upload payloads. `files/edits` holds editor working copies and their
@@ -123,17 +153,20 @@ document provider. Its address is passed as a runtime instrumentation argument, 
    File actions can discard pending changes explicitly. A rename rejected with HTTP 502 retries with a path-only
    destination, retaining the original ETag and overwrite protections. Updating a connection can replace expired
    credentials. Use a separate connection for another account to keep pending uploads and cached data isolated.
-5. Local metadata and credentials belong to this Android installation. Export a copy before removing a
-   connection, clearing application data or uninstalling Axes. Removing a connection never deletes server files.
+5. Local metadata and credentials belong to this Android installation. Shared files remain after uninstall, but their
+   tracking metadata does not. Export private retained files before clearing application data or uninstalling Axes.
+   Removing a connection removes its tracked cached/offline files, never server files or unknown shared files.
 
 ## Current limits
 
 1. Folder renaming/deletion and whole-device folder mirroring are not implemented. The browser and Android
-   document picker use an application-owned cache; Android does not expose a Windows-style local drive.
+   document picker use a cache; Android does not expose a Windows-style local drive. The shared offline folder is
+   configured once. If its permission is revoked, select the same folder again using **Restore access**.
 2. One file can be edited by one external editor at a time. Editors must close their writable descriptor
    to queue an upload. **Open** reads the existing cache; **Share** hands out a read-only temporary copy.
-   Use **Edit in another app** to save back. Apps with their own filesystem-only browser cannot see Axes' private
-   cache as a normal storage folder; they must open files through Android's document picker or Axes' **Open** action.
+   Use **Edit in another app** to save back, or edit an existing tracked shared file and synchronize it afterwards.
+   Shared files are visible to file browsers and media players with permission to read that device folder.
+   Use **Sync offline changes** to import new files and folders placed in shared storage, or upload individual files in Axes.
 3. Large transfers use WorkManager and can be deferred or interrupted by Android. Resumable HTTP uploads,
    foreground transfer notifications, certificate exceptions and non-Basic authentication are not implemented.
 4. The first UI uses the light theme. Physical devices, unusual DAV servers and long-running background behavior

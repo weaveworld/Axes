@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileNotFoundException
-import java.io.RandomAccessFile
+import android.system.Os
 import java.util.concurrent.ConcurrentHashMap
 
 class AxesDocumentsProvider : DocumentsProvider() {
@@ -144,15 +144,14 @@ class AxesDocumentsProvider : DocumentsProvider() {
         // Size and reads must refer to one open file, including offline fallback and discarded edits.
         val file = lazy {
             signal?.throwIfCanceled()
-            RandomAccessFile(runBlocking { repository.cachedFile(documentId) }, "r")
+            runBlocking { repository.cachedFile(documentId) }.open()
         }
         return context!!.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
             ParcelFileDescriptor.MODE_READ_ONLY, object : ProxyFileDescriptorCallback() {
-                override fun onGetSize(): Long = file.value.length()
+                override fun onGetSize(): Long = file.value.statSize
                 override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
                     signal?.throwIfCanceled()
-                    file.value.seek(offset)
-                    return file.value.read(data, 0, size).coerceAtLeast(0)
+                    return Os.pread(file.value.fileDescriptor, data, 0, size, offset).coerceAtLeast(0)
                 }
                 override fun onRelease() { if (file.isInitialized()) file.value.close() }
             }, io)

@@ -54,7 +54,8 @@ class UpgradeTest {
                 repo.dao.put(Connection("upgrade-credentials", "Saved account", "https://example.invalid/dav/", "upgrade", paused = true))
                 CredentialVault(app).save("upgrade-credentials", "upgrade-only-secret")
                 val cached = repo.dao.documentAt(cid, "cached.txt")!!
-                repo.cachedFile(cached.id)
+                app.contentResolver.openInputStream(android.provider.DocumentsContract.buildDocumentUri(
+                    "${app.packageName}.documents", cached.id))!!.use { assertEquals("offline content", it.bufferedReader().readText()) }
                 repo.pin(cached.id, true)
                 val source = File(app.cacheDir, "upgrade-source").apply { writeText("unsent edit") }
                 val pending = repo.importFile(cid, "", "pending.txt", source)

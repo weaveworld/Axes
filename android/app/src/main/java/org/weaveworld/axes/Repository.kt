@@ -1,6 +1,8 @@
 package org.weaveworld.axes
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.provider.DocumentsContract
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -23,11 +25,61 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     val busy = MutableStateFlow<String?>(null)
     private val syncGate = Mutex() // One sync pass or connection reconfiguration at a time.
     private val gate = Mutex() // One state/transfer step, released between files and folder listings.
-    private val content = File(context.filesDir, "content").apply { mkdirs() }
+    val offline = OfflineCache(context)
+    private val content = offline.privateDirectory
     private val payloads = File(context.filesDir, "pending").apply { mkdirs() }
     private val edits = File(context.filesDir, "edits").apply { mkdirs() }
     private val openEditors = mutableSetOf<String>()
     @Volatile private var recovered = false
+
+    suspend fun configureOfflineFolder(uri: Uri) = withContext(Dispatchers.IO) {
+        syncGate.withLock { gate.withLock {
+            context.contentResolver.takePersistableUriPermission(uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            offline.configure(uri)
+            recoverEdits()
+            reconcileOffline()
+        } }
+        requestSync(context)
+    }
+
+    private fun reconcileOffline() {
+        if (offline.root == null) return
+        for (connection in dao.connections()) {
+            for (document in dao.documents(connection.id)) {
+                if (document.directory) {
+                    if (document.pinned) offline.folder(connection, document.path)
+                    continue
+                }
+                if (offline.sharedUri(document.id) != null) {
+                    offline.rename(document)
+                    if (offline.changed(document.id)) {
+                        require(document.id !in openEditors && dao.documentOperations(document.id).none { it.kind != "UPLOAD" }) {
+                            "Close the editor or finish the pending operation for ${document.path}"
+                        }
+                        val temporary = File(content, "${document.id}.external")
+                        try {
+                            offline.content(document.id).copyTo(temporary, overwrite = true)
+                            val pending = dao.documentOperations(document.id).firstOrNull { it.kind == "UPLOAD" }
+                            stage(document, temporary, pending?.baseEtag ?: document.contentEtag,
+                                pending?.baseHash ?: document.contentHash, publish = false)
+                            offline.accept(document.id, sha256(temporary))
+                        } finally { temporary.delete() }
+                    }
+                }
+                val privateFile = File(content, document.id)
+                if (document.pinned && document.dirty && offline.sharedUri(document.id) == null && !privateFile.exists()) {
+                    val operation = dao.documentOperations(document.id).lastOrNull { it.kind == "UPLOAD" }
+                        ?: error("Pending local content is missing: ${document.path}")
+                    val payload = File(payloads, operation.payload!!)
+                    check(payload.exists() && sha256(payload) == document.contentHash) { "Pending local content is damaged" }
+                    payload.copyTo(privateFile)
+                }
+                if ((document.pinned || offline.sharedUri(document.id) != null) && privateFile.exists())
+                    offline.replace(dao.document(document.id)!!, connection, privateFile)
+            }
+        }
+    }
 
     suspend fun addConnection(name: String, url: String, username: String, password: String): String = withContext(Dispatchers.IO) {
         gate.withLock {
@@ -66,16 +118,17 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         syncGate.withLock {
             gate.withLock {
                 recoverEdits()
+                reconcileOffline()
                 require(dao.operations(id).isEmpty()) { "Resolve pending transfers before removing this connection" }
                 require(openEditors.none { dao.document(it)?.connectionId == id }) {
                     "Close editors before removing this connection"
                 }
                 val documents = dao.documents(id)
+                documents.forEach { offline.delete(it.id) }
                 db.runInTransaction {
                     documents.forEach { dao.removeDocument(it.id) }
                     dao.removeCollections(id); dao.removeEvents(id); dao.removeConnection(id)
                 }
-                documents.forEach { File(content, it.id).delete() }
                 vault.remove(id)
                 notifyDocuments()
             }
@@ -108,6 +161,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             val document = if (existing != null && !existing.remote && existing.cached && !existing.dirty &&
                 existing.id !in pending && existing.id !in openEditors && !existing.directory) {
                 val retainedPath = "${existing.path} (retained ${existing.id})"
+                offline.rename(existing.copy(path = retainedPath))
                 dao.put(existing.copy(path = retainedPath))
                 null
             } else existing
@@ -136,11 +190,11 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         dao.put(CollectionState(connectionId, path, listing.token))
     }
 
-    suspend fun cachedFile(id: String): File = withContext(Dispatchers.IO) {
+    suspend fun cachedFile(id: String): CachedContent = withContext(Dispatchers.IO) {
         // Reading existing bytes does not need the lock held by a network transfer. Touch only the access timestamp.
         if (recovered) {
             val document = dao.document(id)
-            val file = File(content, id)
+            val file = offline.content(id)
             if (document != null && !document.directory && document.cached && file.exists() &&
                 (document.dirty || !document.remote || !document.stale && document.contentEtag == document.etag) &&
                 (!document.dirty || sha256(file) == document.contentHash)) {
@@ -148,20 +202,23 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 return@withContext file
             }
         }
-        gate.withLock { recoverEdits(); ensureCached(id) }
+        gate.withLock { recoverEdits(); reconcileOffline(); ensureCached(id) }
     }
 
-    private fun ensureCached(id: String, allowStale: Boolean = true): File {
+    private fun ensureCached(id: String, allowStale: Boolean = true): CachedContent {
         val document = dao.document(id) ?: throw IOException("File no longer exists")
         require(!document.directory) { "Select a file" }
-        val file = File(content, id)
+        var file = offline.content(id)
         if (document.dirty && (!file.exists() || sha256(file) != document.contentHash)) {
             val operation = dao.documentOperations(id).lastOrNull { it.kind == "UPLOAD" }
                 ?: throw IOException("Pending local content is missing; synchronization stopped")
             val payload = File(payloads, operation.payload!!)
             require(payload.exists()) { "Pending local content is missing; synchronization stopped" }
             check(sha256(payload) == document.contentHash) { "Pending local content is damaged" }
-            payload.copyTo(file, overwrite = true)
+            val temporary = File(content, "$id.repair")
+            payload.copyTo(temporary, overwrite = true)
+            offline.replace(document, dao.connection(document.connectionId)!!, temporary)
+            file = offline.content(id)
         }
         if (file.exists() && (document.dirty || !document.remote || !document.stale && document.contentEtag == document.etag)) {
             dao.put(document.copy(cached = true, accessed = System.currentTimeMillis()))
@@ -174,7 +231,8 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         try {
             val tag = DavClient(connection.url, connection.username, vault.password(connection.id))
                 .download(document.path, temporary, document.etag, document.size)
-            check(temporary.renameTo(file)) { "Cannot finish download" }
+            offline.replace(document, connection, temporary)
+            file = offline.content(id)
             dao.put(document.copy(cached = true, contentEtag = tag ?: document.etag, etag = tag ?: document.etag,
                 contentHash = sha256(file), size = file.length(), accessed = System.currentTimeMillis(), stale = false, error = null))
         } catch (e: Exception) {
@@ -194,6 +252,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             val document = dao.document(id) ?: return@withLock
             (if (document.directory) dao.subtree(document.connectionId, document.path) else listOf(document))
                 .forEach { dao.put(it.copy(pinned = value)) }
+            reconcileOffline()
         }
         requestSync(context)
     }
@@ -201,13 +260,14 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun free(id: String) = withContext(Dispatchers.IO) {
         gate.withLock {
             recoverEdits()
+            reconcileOffline()
             val document = dao.document(id) ?: return@withLock
             val candidates = if (document.directory) dao.subtree(document.connectionId, document.path) else listOf(document)
             val pending = dao.operations(document.connectionId).mapTo(hashSetOf(), Operation::documentId)
             require(candidates.none { it.dirty || !it.remote || it.id in pending }) {
                 "Pending edits or retained local copies must be synchronized or exported first"
             }
-            candidates.forEach { File(content, it.id).delete(); dao.put(it.copy(cached = false, pinned = false, contentEtag = null, contentHash = null)) }
+            candidates.forEach { offline.delete(it.id); dao.put(it.copy(cached = false, pinned = false, contentEtag = null, contentHash = null)) }
         }
     }
 
@@ -241,12 +301,13 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun delete(id: String) = withContext(Dispatchers.IO) {
         gate.withLock {
             recoverEdits()
+            reconcileOffline()
             val document = dao.document(id) ?: return@withLock
             require(!document.directory) { "Folder deletion is not supported yet" }
             require(id !in openEditors) { "Close the editor first" }
             require(dao.documentOperations(id).isEmpty()) { "Wait for pending transfers first" }
             if (!document.remote) {
-                dao.removeDocument(id); File(content, id).delete()
+                offline.delete(id); dao.removeDocument(id)
             } else {
                 require(!document.etag.isNullOrEmpty()) { "Server did not provide an ETag; safe deletion is unavailable" }
                 dao.put(Operation(UUID.randomUUID().toString(), id, document.connectionId, "DELETE", document.path, baseEtag = document.etag))
@@ -258,6 +319,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun rename(id: String, name: String) = withContext(Dispatchers.IO) {
         gate.withLock {
             recoverEdits()
+            reconcileOffline()
             val document = dao.document(id) ?: return@withLock
             require(!document.directory) { "Folder renaming is not supported yet" }
             require(id !in openEditors) { "Close the editor first" }
@@ -275,6 +337,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun discardPending(id: String) = withContext(Dispatchers.IO) {
         gate.withLock {
             recoverEdits()
+            reconcileOffline()
             val document = dao.document(id) ?: return@withLock
             require(id !in openEditors) { "Close the editor first" }
             val operations = dao.documentOperations(id)
@@ -289,7 +352,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                     size = -1, contentEtag = null, contentHash = null, error = null) else document.copy(error = null))
             }
             operations.mapNotNull(Operation::payload).forEach { File(payloads, it).delete() }
-            if (!document.remote || operations.any { it.kind == "UPLOAD" }) File(content, id).delete()
+            if (!document.remote || operations.any { it.kind == "UPLOAD" }) offline.delete(id)
             notifyDocuments()
         }
     }
@@ -297,6 +360,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     suspend fun beginEdit(id: String, truncate: Boolean): EditLease = withContext(Dispatchers.IO) {
         gate.withLock {
             recoverEdits()
+            reconcileOffline()
             require(id !in openEditors) { "This file is already open for editing" }
             require(dao.document(id) != null && dao.documentOperations(id).none { it.kind != "UPLOAD" }) {
                 "Wait for the pending operation first"
@@ -372,7 +436,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         recovered = true
     }
 
-    private fun stage(document: Document, source: File, etag: String?, hash: String?) {
+    private fun stage(document: Document, source: File, etag: String?, hash: String?, publish: Boolean = true) {
         val payload = File(payloads, UUID.randomUUID().toString())
         source.copyTo(payload)
         val replaced = dao.documentOperations(document.id).filter { it.kind == "UPLOAD" }
@@ -390,13 +454,55 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         payload.copyTo(temporary, overwrite = true)
         check(temporary.renameTo(File(content, document.id))) { "Cannot save local edit" }
         replaced.forEach { File(payloads, it.payload!!).delete() }
+        if (publish) offline.replace(dao.document(document.id)!!, dao.connection(document.connectionId)!!, File(content, document.id))
     }
 
-    suspend fun sync(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun sync(offlineConnectionId: String? = null): Boolean = withContext(Dispatchers.IO) {
         syncGate.withLock {
-            gate.withLock { recoverEdits() }
             var successful = true
             try {
+                gate.withLock {
+                    recoverEdits()
+                    if (offlineConnectionId != null) {
+                        val connection = dao.connection(offlineConnectionId) ?: error("Connection no longer exists")
+                        require(!connection.paused) { "Resume this connection before synchronizing offline changes" }
+                        require(offline.root != null) { "Choose the shared offline folder first" }
+                        busy.value = "Scanning offline changes in ${connection.name}"
+                        for (entry in offline.scan(connection)) {
+                            currentCoroutineContext().ensureActive()
+                            val current = dao.documentAt(connection.id, entry.path)
+                            require(current == null || current.directory == entry.directory) {
+                                "File and folder conflict: ${entry.path}"
+                            }
+                            if (entry.directory) {
+                                if (current == null) {
+                                    val document = Document(UUID.randomUUID().toString(), connection.id, entry.path,
+                                        true, remote = false, pinned = true)
+                                    db.runInTransaction {
+                                        dao.put(document)
+                                        dao.put(Operation(UUID.randomUUID().toString(), document.id, connection.id, "MKCOL", entry.path))
+                                    }
+                                }
+                            } else if (current == null || offline.sharedUri(current.id) == null) {
+                                val document = current ?: Document(UUID.randomUUID().toString(), connection.id, entry.path,
+                                    false, remote = false)
+                                require(document.id !in openEditors && dao.documentOperations(document.id).none { it.kind != "UPLOAD" }) {
+                                    "Finish the pending operation or close the editor for ${entry.path}"
+                                }
+                                val source = File(content, "${document.id}.import")
+                                try {
+                                    CachedContent(context, entry.uri).copyTo(source, overwrite = true)
+                                    val pending = dao.documentOperations(document.id).firstOrNull { it.kind == "UPLOAD" }
+                                    stage(document.copy(pinned = true), source,
+                                        if (pending != null) pending.baseEtag else document.contentEtag,
+                                        if (pending != null) pending.baseHash else document.contentHash)
+                                } finally { source.delete() }
+                            }
+                        }
+                        dao.put(Event(connectionId = connection.id, message = "Scanned shared offline changes"))
+                    }
+                    reconcileOffline()
+                }
                 connections@ for (connection in dao.connections().filterNot(Connection::paused)) {
                     gate.withLock { busy.value = "Synchronizing ${connection.name}" }
                     try {
@@ -475,21 +581,30 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 gate.withLock {
                     // A fixed 512 MiB budget applies only to clean, unpinned cache files.
                     val candidates = dao.evictionCandidates()
-                    var total = candidates.sumOf { File(content, it.id).length() }
+                    var total = candidates.sumOf { offline.content(it.id).let { file -> if (file.exists()) file.length() else 0 } }
                     candidates.forEach {
                         if (total > 512L * 1024 * 1024) {
-                            val file = File(content, it.id)
+                            val file = offline.content(it.id)
                             val size = file.length()
-                            if (file.delete()) {
-                                total -= size; dao.put(it.copy(cached = false, contentEtag = null, contentHash = null))
-                            }
+                            offline.delete(it.id)
+                            total -= size; dao.put(it.copy(cached = false, contentEtag = null, contentHash = null))
                         }
                     }
                     dao.trimEvents(); notifyDocuments()
                 }
                 successful
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                dao.connections().filter { offlineConnectionId == null || it.id == offlineConnectionId }
+                    .forEach { dao.syncFailed(it.id, e.message ?: "Offline storage is unavailable") }
+                dao.put(Event(connectionId = offlineConnectionId.orEmpty(), message = e.message ?: "Offline storage is unavailable", error = true))
+                false
             } finally {
-                withContext(NonCancellable) { gate.withLock { busy.value = null } }
+                withContext(NonCancellable) {
+                    gate.withLock { busy.value = null }
+                    // Retry queued work durably, including conflict copies created during this foreground pass.
+                    if (offlineConnectionId != null) requestSync(context)
+                }
             }
         }
     }
@@ -501,7 +616,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 val payload = File(payloads, operation.payload!!)
                 val hash = requireNotNull(document.contentHash) { "Missing upload checksum" }
                 if (!payload.exists() || sha256(payload) != hash) {
-                    val cached = File(content, document.id)
+                    val cached = offline.content(document.id)
                     check(cached.exists() && sha256(cached) == hash) { "No intact local copy of the pending upload" }
                     cached.copyTo(payload, overwrite = true)
                     check(sha256(payload) == hash) { "Cannot restore pending upload" }
@@ -540,7 +655,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                     dao.removeOperation(operation.id)
                                     dao.put(Event(connectionId = document.connectionId, message = "Conflict preserved: $name"))
                                 }
-                                File(content, document.id).delete()
+                                offline.delete(document.id)
                                 payload.delete()
                                 return
                             }
@@ -549,7 +664,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 }
                 val temporary = File(content, "${document.id}.staged")
                 payload.copyTo(temporary, overwrite = true)
-                check(temporary.renameTo(File(content, document.id))) { "Cannot restore uploaded content" }
+                offline.replace(document, dao.connection(document.connectionId)!!, temporary)
                 // Only the PUT/GET response tag identifies these bytes; a later stat may describe someone else's edit.
                 db.runInTransaction {
                     dao.put(dao.document(document.id)!!.copy(remote = true, dirty = false, etag = tag, contentEtag = tag,
@@ -573,7 +688,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                     dao.removeOperation(operation.id)
                     dao.removeDocument(document.id)
                 }
-                File(content, document.id).delete()
+                offline.delete(document.id)
             }
             "MOVE" -> {
                 val destination = operation.destination!!
@@ -586,6 +701,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 val source = client.stat(operation.path)
                 if (source != null) client.move(operation.path, destination, operation.baseEtag!!)
                 else require(client.stat(destination)?.etag == operation.baseEtag) { "Cannot verify interrupted rename" }
+                offline.rename(document.copy(path = destination))
                 db.runInTransaction {
                     dao.put(dao.document(document.id)!!.copy(path = destination, error = null))
                     dao.removeOperation(operation.id)

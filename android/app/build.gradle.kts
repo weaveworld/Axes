@@ -18,8 +18,8 @@ android {
         applicationId = "org.weaveworld.axes"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.3.20261214"
+        versionCode = 7
+        versionName = "1.3.20261215"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     if (keystorePath != null) {
