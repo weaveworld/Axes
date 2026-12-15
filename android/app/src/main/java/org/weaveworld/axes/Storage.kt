@@ -79,7 +79,7 @@ interface AxesDao {
     @Query("UPDATE documents SET accessed=:time WHERE id=:id") fun accessed(id: String, time: Long)
     @Query("SELECT * FROM collections WHERE connectionId=:connectionId") fun collections(connectionId: String): List<CollectionState>
     @Query("SELECT * FROM collections WHERE connectionId=:connectionId AND path=:path") fun collection(connectionId: String, path: String): CollectionState?
-    @Query("SELECT * FROM operations WHERE connectionId=:connectionId ORDER BY created, id") fun operations(connectionId: String): List<Operation>
+    @Query("SELECT * FROM operations WHERE connectionId=:connectionId ORDER BY created, length(path), id") fun operations(connectionId: String): List<Operation>
     @Query("SELECT * FROM operations WHERE documentId=:id ORDER BY created, id") fun documentOperations(id: String): List<Operation>
     @Query("SELECT * FROM operations WHERE id=:id") fun operation(id: String): Operation?
     @Insert(onConflict = OnConflictStrategy.REPLACE) fun put(connection: Connection)

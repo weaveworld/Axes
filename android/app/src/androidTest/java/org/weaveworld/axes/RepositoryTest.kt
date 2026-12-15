@@ -448,6 +448,66 @@ class RepositoryTest {
         assertEquals("latest edit", repository.cachedFile(id).readText())
     }
 
+    @Test fun sharedOfflineMigrationAndSynchronization() = runBlocking(Dispatchers.IO) {
+        val tree = InstrumentationRegistry.getArguments().getString("sharedOfflineTree")
+        org.junit.Assume.assumeTrue("Select a local offline folder on the test device first", tree != null)
+        files["movie.mp4"] = "original" to "\"base\""
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "movie.mp4")!!.id
+        repository.cachedFile(id)
+        repository.pin(id, true)
+        val source = File(context.filesDir, "source").apply { writeText("queued bytes") }
+        val pending = repository.importFile(connectionId, "", "queued.txt", source)
+        repository.pin(pending, true)
+        val operation = database.dao().documentOperations(pending).single()
+        val before = server.requestCount
+        repository.configureOfflineFolder(android.net.Uri.parse(tree))
+        assertEquals(before, server.requestCount) // Migration works without re-downloading or uploading unsent edits.
+        assertFalse(File(context.filesDir, "content/$id").exists())
+        assertFalse(File(context.filesDir, "content/$pending").exists())
+        assertEquals(operation, database.dao().documentOperations(pending).single())
+        assertTrue(File(context.filesDir, "pending/${operation.payload}").exists())
+        var uri = repository.offline.sharedUri(id)!!
+        assertTrue(android.provider.DocumentsContract.getDocumentId(uri).endsWith("/movie.mp4"))
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals("original", repository.cachedFile(id).readText())
+        assertEquals("queued bytes", repository.cachedFile(pending).readText())
+        files["movie.mp4"] = "remote update" to "\"next\""
+        assertTrue(repository.sync())
+        assertEquals(uri, repository.offline.sharedUri(id))
+        assertEquals("remote update", repository.cachedFile(id).readText())
+        assertEquals("queued bytes", files["queued.txt"]!!.first)
+        context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write("shared edit".toByteArray()) }
+        assertTrue(repository.sync())
+        assertEquals("shared edit", files["movie.mp4"]!!.first)
+        assertEquals(uri, repository.offline.sharedUri(id))
+        assertFalse(File(context.filesDir, "content/$id").exists())
+        repository.rename(id, "renamed.mp4")
+        assertTrue(repository.sync())
+        uri = repository.offline.sharedUri(id)!!
+        assertTrue(android.provider.DocumentsContract.getDocumentId(uri).endsWith("/renamed.mp4"))
+        assertEquals("shared edit", files["renamed.mp4"]!!.first)
+        // A killed process may leave a partially written shared file and the complete private staging copy.
+        val recovery = File(context.filesDir, "content/$id").apply { writeText("recovered shared write") }
+        val metadata = File(context.filesDir, "offline.json")
+        val state = org.json.JSONObject(metadata.readText())
+        state.getJSONObject("files").getJSONObject(id).put("writing", sha256(recovery))
+        metadata.writeText(state.toString())
+        context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write("partial".toByteArray()) }
+        repository = Repository(context, database, CredentialVault(context))
+        repository.configureOfflineFolder(android.net.Uri.parse(tree))
+        assertEquals("recovered shared write", repository.cachedFile(id).readText())
+        assertFalse(recovery.exists())
+        // The shared cache's removal is not a request to delete a server file.
+        repository.free(id)
+        assertEquals("shared edit", files["renamed.mp4"]!!.first)
+        assertNull(repository.offline.sharedUri(id))
+        assertFalse(database.dao().document(id)!!.cached)
+        repository.free(pending)
+        assertTrue(android.provider.DocumentsContract.deleteDocument(context.contentResolver,
+            repository.offline.folder(database.dao().connection(connectionId)!!, "")))
+    }
+
     @Test fun deferredUploadRetainsEditUntilServerConfirmsIt() = runBlocking(Dispatchers.IO) {
         files["note"] = "original" to "\"base\""
         repository.refresh(connectionId, "")

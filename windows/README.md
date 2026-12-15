@@ -252,7 +252,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.3.20261214-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.3.20261215-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -268,13 +268,13 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Release workflow can be run manually to produce downloadable build artifacts. Pushing a version tag matching
-the shared version (for example `@1.3.20261214`) builds/tests both ports and attaches the Windows installer, signed
+the shared version (for example `@1.3.20261215`) builds/tests both ports and attaches the Windows installer, signed
 Android APK and their checksums to a GitHub Release after both builds pass. Configure the Android signing secrets
 as described in `android/README.md`. The Windows installer is unsigned; Windows code signing requires a separately
 configured signing identity. To add missing assets to an existing release, run Release with `release_tag` set to
 its tag. Existing assets are kept.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1214`.
+so `AssemblyVersion` is `1.3.0.0` and `FileVersion` splits the date as `1.3.2026.1215`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
 Upgrades reuse the stable `AppId=Axes`, previous installation directory and startup preference. Setup stops Axes
