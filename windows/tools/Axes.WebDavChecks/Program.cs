@@ -6,14 +6,24 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Axes.Sync;
 
-if (args.Length != 1)
+if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] != "--preserve-dates")
 {
-    Console.WriteLine("Usage: Axes.WebDavChecks <WebDAV server URL>");
+    Console.WriteLine("Usage: Axes.WebDavChecks <WebDAV server URL> [--preserve-dates]");
     return 2;
 }
 using var transport = new ListingCounterHandler(new HttpClientHandler { AllowAutoRedirect = false });
 using var http = new HttpClient(transport);
 http.Timeout = TimeSpan.FromSeconds(30);
+var username = Environment.GetEnvironmentVariable("AXES_TEST_DAV_USERNAME");
+if (!string.IsNullOrEmpty(username))
+{
+    if (!args[0].StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        throw new ArgumentException("Authenticated tests require HTTPS.");
+    http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(
+        Encoding.UTF8.GetBytes(username + ":" + Environment.GetEnvironmentVariable("AXES_TEST_DAV_PASSWORD"))));
+}
+var preserveDates = args.Length == 2;
+var originalDate = DateTimeOffset.Parse("2001-02-03T04:05:06Z");
 var id = "axes-test-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8];
 var endpoint = new Uri(new Uri(args[0].TrimEnd('/') + '/'), id + '/');
 var local = Path.GetFullPath(Path.Combine("artifacts", "webdav-checks", id));
@@ -30,10 +40,23 @@ try
 {
     engine = new SyncEngine(local, remote);
     File.WriteAllText(Path.Combine(local, "local.txt"), "first local version");
+    if (preserveDates)
+        File.SetLastWriteTimeUtc(Path.Combine(local, "local.txt"), originalDate.UtcDateTime);
     var result = await engine.SyncOnceAsync();
     if (result.Uploaded != 1 || await http.GetStringAsync(new Uri(endpoint, "local.txt")) != "first local version")
         throw new Exception("Initial upload failed.");
     checks.Add("upload");
+    if (preserveDates)
+    {
+        if ((await remote.ListAsync(new Regex("^$"), default)).Entries["local.txt"].Modified != originalDate)
+            throw new Exception("The server did not retain the upload's Last-Modified date.");
+        File.SetLastWriteTimeUtc(Path.Combine(local, "local.txt"), DateTime.UtcNow);
+        result = await engine.SyncOnceAsync();
+        if (result != new SyncResult(0, 0, 0, 0, 0) ||
+            File.GetLastWriteTimeUtc(Path.Combine(local, "local.txt")) != originalDate.UtcDateTime)
+            throw new Exception("An identical local file's date was not repaired without a content transfer.");
+        checks.Add("upload date retained by server and matching local date safely repaired");
+    }
 
     var supportsSync = transport.Reports > 0;
     var propFinds = transport.PropFinds;
@@ -53,13 +76,23 @@ try
     checks.Add(supportsSync ? "DAV Sync reports and cached listings survive restart without PROPFIND" :
         "ordinary WebDAV full-listing fallback");
 
-    using (var response = await http.PutAsync(new Uri(endpoint, "remote.txt"),
-        new StringContent("first remote version")))
-        response.EnsureSuccessStatusCode();
+    using (var body = new StringContent("first remote version"))
+    {
+        if (preserveDates)
+            body.Headers.LastModified = originalDate.AddDays(1);
+        using (var response = await http.PutAsync(new Uri(endpoint, "remote.txt"), body))
+            response.EnsureSuccessStatusCode();
+    }
     result = await engine.SyncOnceAsync();
     if (result.Downloaded != 1 || File.ReadAllText(Path.Combine(local, "remote.txt")) != "first remote version")
         throw new Exception("Initial download failed.");
     checks.Add("download");
+    if (preserveDates)
+    {
+        if (File.GetLastWriteTimeUtc(Path.Combine(local, "remote.txt")) != originalDate.AddDays(1).UtcDateTime)
+            throw new Exception("A download did not retain its server date.");
+        checks.Add("download retains server date");
+    }
 
     var originalTag = (await remote.ListAsync(new Regex("^$"), default)).Entries["local.txt"].ETag;
     using (var request = new HttpRequestMessage(HttpMethod.Put, new Uri(endpoint, "local.txt")))
@@ -139,10 +172,13 @@ try
     engine.Dispose();
     engine = null;
     File.WriteAllText(Path.Combine(local, "lost-response.txt"), "committed before response was lost");
-    using (var flaky = new HttpClient(new LostResponseHandler(new HttpClientHandler())))
-    using (var interrupted = new SyncEngine(local, new WebDavClient(flaky, endpoint)))
+    using (var flaky = new HttpClient(new LostResponseHandler(new HttpClientHandler { AllowAutoRedirect = false })))
+    {
+        flaky.DefaultRequestHeaders.Authorization = http.DefaultRequestHeaders.Authorization;
+        using var interrupted = new SyncEngine(local, new WebDavClient(flaky, endpoint));
         if ((await interrupted.SyncOnceAsync()).Failed != 1)
             throw new Exception("Lost-response scenario did not retain the upload.");
+    }
     engine = new SyncEngine(local, remote);
     result = await engine.SyncOnceAsync();
     if (result.Failed != 0 || result.Conflicts != 0 || engine.State.ReadPending().Count != 0)

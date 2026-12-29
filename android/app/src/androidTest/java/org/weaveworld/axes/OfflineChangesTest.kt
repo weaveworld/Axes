@@ -22,6 +22,10 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -35,6 +39,8 @@ class OfflineChangesTest {
     private lateinit var connectionId: String
     private lateinit var folder: Uri
     private val files = ConcurrentHashMap<String, Pair<String, String>>()
+    private val modified = ConcurrentHashMap<String, Long>()
+    private val httpDate = DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
     private val directories = ConcurrentHashMap.newKeySet<String>().apply { add("") }
     private val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
     private val extraFiles = mutableListOf<Uri>()
@@ -66,6 +72,7 @@ class OfflineChangesTest {
                                 (if (it in directories) "<d:collection/>" else "") + "</d:resourcetype>" +
                                 "<d:getetag>${files[it]?.second?.replace("\"", "&quot;").orEmpty()}</d:getetag>" +
                                 "<d:getcontentlength>${files[it]?.first?.toByteArray()?.size ?: 0}</d:getcontentlength>" +
+                                (modified[it]?.let { date -> "<d:getlastmodified>${httpDate.format(Instant.ofEpochMilli(date))}</d:getlastmodified>" } ?: "") +
                                 "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
                         } + "</d:multistatus>")
                     }
@@ -81,11 +88,16 @@ class OfflineChangesTest {
                         else -> {
                             val tag = "\"${UUID.randomUUID()}\""
                             files[path] = request.body.readUtf8() to tag
+                            request.getHeader("Last-Modified")?.let {
+                                modified[path] = Instant.from(httpDate.parse(it)).toEpochMilli()
+                            }
                             MockResponse().setResponseCode(201).setHeader("ETag", tag)
                         }
                     }
                     "GET" -> if (current == null) MockResponse().setResponseCode(404) else
-                        MockResponse().setBody(current.first).setHeader("ETag", current.second)
+                        MockResponse().setBody(current.first).setHeader("ETag", current.second).apply {
+                            modified[path]?.let { setHeader("Last-Modified", httpDate.format(Instant.ofEpochMilli(it))) }
+                        }
                     else -> MockResponse().setResponseCode(405)
                 }
             }
@@ -109,6 +121,27 @@ class OfflineChangesTest {
             if (text == null) DocumentsContract.Document.MIME_TYPE_DIR else "text/plain", name)!!
         if (text != null) context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
         return uri
+    }
+
+    @Test fun sharedFileDatesAreRepairedOnlyForMatchingContents() = runBlocking(Dispatchers.IO) {
+        val uri = create(folder, "dated.txt", "same bytes")
+        val file = CachedContent(context, uri)
+        val hash = sha256(file)
+        val date = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        if (!file.canSetModified) {
+            val before = file.modified()
+            assertFalse(file.repairModified(date, hash))
+            assertEquals(before, file.modified())
+            assertEquals("same bytes", file.readText())
+            return@runBlocking
+        }
+        assertTrue(file.repairModified(date, hash))
+        assertEquals(date, file.modified())
+        context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write("new local bytes".toByteArray()) }
+        val localDate = file.modified()
+        assertFalse(file.repairModified(date, hash))
+        assertEquals(localDate, file.modified())
+        assertEquals("new local bytes", file.readText())
     }
 
     @Test fun importsNestedFoldersAndFilesWithoutPropagatingMissingCache() = runBlocking(Dispatchers.IO) {
@@ -156,6 +189,10 @@ class OfflineChangesTest {
         val project = create(folder, "Batch")
         val nested = create(project, "Nested")
         val uri = create(nested, "queued.txt", "durable local bytes")
+        val source = CachedContent(context, uri)
+        val date = Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        if (source.canSetModified) assertTrue(source.repairModified(date, sha256(source)))
+        val originalDate = source.modified() / 1000 * 1000
         rejectWrites = true
         assertFalse(repository.sync(connectionId))
         val document = database.dao().documentAt(connectionId, "Batch/Nested/queued.txt")!!
@@ -164,6 +201,7 @@ class OfflineChangesTest {
         assertTrue(document.pinned && document.cached && document.dirty)
         assertEquals(uri, repository.offline.sharedUri(document.id))
         assertEquals("durable local bytes", repository.cachedFile(document.id).readText())
+        assertEquals(originalDate, repository.cachedFile(document.id).modified() / 1000 * 1000)
         // Simulate process death after committing the upload payload, before storing its shared binding/cache copy.
         val metadata = File(context.filesDir, "offline.json")
         val state = JSONObject(metadata.readText())
@@ -179,12 +217,37 @@ class OfflineChangesTest {
         rejectWrites = false
         assertTrue(repository.sync())
         assertEquals("durable local bytes", files["Batch/Nested/queued.txt"]!!.first)
+        assertEquals(originalDate, modified["Batch/Nested/queued.txt"])
         assertTrue(database.dao().operations(connectionId).isEmpty())
         assertFalse(files.containsKey("not-scanned.txt"))
         assertFalse(File(context.filesDir, "content/${document.id}").exists())
         repository.pause(connectionId)
         assertFalse(repository.sync(connectionId))
         assertNull(database.dao().documentAt(connectionId, "not-scanned.txt"))
+    }
+
+    @Test fun sharedDownloadsPreserveAndRepairDatesWithoutUploadingCleanContents() = runBlocking(Dispatchers.IO) {
+        val date = Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        files["remote.txt"] = "remote bytes" to "\"version\""
+        modified["remote.txt"] = date
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "remote.txt")!!
+        repository.pin(document.id, true)
+        assertTrue(repository.sync())
+        val cached = repository.cachedFile(document.id)
+        assertEquals(date, database.dao().document(document.id)!!.modified)
+        if (cached.canSetModified) {
+            assertEquals(date, cached.modified())
+            assertTrue(cached.repairModified(date + 86_400_000, sha256(cached)))
+        }
+        assertTrue(repository.sync(connectionId))
+        if (cached.canSetModified) assertEquals(date, cached.modified())
+        modified["remote.txt"] = date + 2_000 // A server-side touch can retain the same ETag and bytes.
+        assertTrue(repository.sync(connectionId))
+        assertEquals(date + 2_000, database.dao().document(document.id)!!.modified)
+        if (cached.canSetModified) assertEquals(date + 2_000, cached.modified())
+        assertEquals("remote bytes", cached.readText())
+        assertTrue(requests.none { it.startsWith("PUT ") })
     }
 
     @Test fun preservesServerCollisionsAndSharedEditsAsConflictCopies() = runBlocking(Dispatchers.IO) {

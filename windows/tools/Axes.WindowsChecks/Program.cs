@@ -138,6 +138,20 @@ try
     checks.Add("a remote edit updates a clean pinned placeholder without a false conflict");
     Console.WriteLine("PASS: " + checks[^1]);
 
+    var remoteDate = (await remote.ListAsync(new System.Text.RegularExpressions.Regex("^$"), default))
+        .Entries["on-demand.txt"].Modified;
+    if (remoteDate is not null)
+    {
+        if (File.GetLastWriteTimeUtc(filename) != remoteDate.Value.UtcDateTime)
+            throw new Exception("A pinned download lost the server's modification date.");
+        File.SetLastWriteTimeUtc(filename, remoteDate.Value.UtcDateTime.AddDays(1));
+        if ((await engine.SyncOnceAsync()).Failed != 0 || File.GetLastWriteTimeUtc(filename) != remoteDate.Value.UtcDateTime ||
+            !provider.Inspect(filename).IsInSync || !provider.Inspect(filename).IsPinned)
+            throw new Exception("Repairing an equal-content date lost the cloud identity or pin policy.");
+        checks.Add("pinned downloads preserve dates and equal-content repairs retain cloud state");
+        Console.WriteLine("PASS: " + checks[^1]);
+    }
+
     provider.FreeSpace(filename);
     using (var reader = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read))
     {
@@ -350,10 +364,10 @@ try
         using (File.Open(busy, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             File.WriteAllText(Path.Combine(root, "independent.txt"), "not blocked");
-            while (session.Status.Error is null)
+            // Metadata repair can enqueue one final watcher event for the completed independent upload.
+            while (session.Status.Error is null || session.Status.Pending != 1)
                 await Task.Delay(50, deadline.Token);
-            if (session.Status.Pending != 1 || await http.GetStringAsync(new Uri(endpoint, "independent.txt")) !=
-                "not blocked")
+            if (await http.GetStringAsync(new Uri(endpoint, "independent.txt")) != "not blocked")
                 throw new Exception("A locked file blocked an unrelated upload or was not queued.");
         }
         while (session.Status.Pending != 0 || session.Status.Error is not null)

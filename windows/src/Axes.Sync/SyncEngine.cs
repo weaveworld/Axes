@@ -130,6 +130,7 @@ public sealed class SyncEngine : IDisposable
             {
                 await source.CopyToAsync(destination, cancellationToken);
                 destination.Flush(true);
+                File.SetLastWriteTimeUtc(destination.SafeFileHandle, File.GetLastWriteTimeUtc(source.SafeFileHandle));
             }
             await using var staged = File.OpenRead(payload);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(staged, cancellationToken));
@@ -141,6 +142,28 @@ public sealed class SyncEngine : IDisposable
             File.Delete(payload);
             throw;
         }
+    }
+
+    private async Task RepairModifiedAsync(string path, string hash, DateTimeOffset? modified,
+        CancellationToken cancellationToken)
+    {
+        var filename = GetLocalPath(path);
+        if (modified is null || hash.StartsWith("cloud:", StringComparison.Ordinal) ||
+            File.GetLastWriteTimeUtc(filename) == modified.Value.UtcDateTime || cloud?.Inspect(filename).IsPartial == true)
+            return;
+        // Keep the verified file open against writes and replacement until its metadata has been updated.
+        using var handle = OperatingSystem.IsWindows()
+            ? CreateFileW(filename.StartsWith(@"\\?\", StringComparison.Ordinal) ? filename :
+                filename.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + filename[2..] : @"\\?\" + filename,
+                0x80000100 /* GENERIC_READ | FILE_WRITE_ATTRIBUTES */, FileShare.Read,
+                IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero)
+            : File.OpenHandle(filename, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        if (handle.IsInvalid)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        await using var source = new FileStream(handle, FileAccess.Read);
+        if (Convert.ToHexString(await SHA256.HashDataAsync(source, cancellationToken)) != hash)
+            return; // A newer local edit keeps its own date and will synchronize on the next pass.
+        File.SetLastWriteTimeUtc(handle, modified.Value.UtcDateTime);
     }
 
     public async Task<SyncResult> SyncOnceAsync(CancellationToken cancellationToken = default,
@@ -490,7 +513,12 @@ public sealed class SyncEngine : IDisposable
                     if (!localChanged && !remoteChanged)
                     {
                         if (entry is not null)
+                        {
+                            await RepairModifiedAsync(path, previous!.Hash, content?.Modified ??
+                                (entry.ETag is not null && !entry.ETag.StartsWith("W/", StringComparison.Ordinal) ? entry.Modified : null),
+                                cancellationToken);
                             cloud?.MarkInSync(remotePath, entry.ETag, previous!.Hash, cloudInfo.IsPinned);
+                        }
                         if (change is not null || content is not null || previous is { FileId: null } && OperatingSystem.IsWindows())
                             State.Complete(path, previous?.Hash, content?.ETag ?? previous?.ETag,
                                 previous is null ? null : LocalFileId(path));
@@ -562,6 +590,9 @@ public sealed class SyncEngine : IDisposable
                             downloaded++;
                             log?.Invoke($"Downloaded: {path}");
                         }
+                        await RepairModifiedAsync(path, content.Hash, content.Modified ??
+                            (content.ETag == entry.ETag && entry.ETag is not null &&
+                                !entry.ETag.StartsWith("W/", StringComparison.Ordinal) ? entry.Modified : null), cancellationToken);
                         State.Complete(path, content.Hash, content.ETag, LocalFileId(path));
                         cloud?.MarkInSync(remotePath, content.ETag, content.Hash, cloudInfo.IsPinned);
                     }
@@ -578,7 +609,7 @@ public sealed class SyncEngine : IDisposable
                         try
                         {
                             await remote.UploadAsync(remotePath, source, entry?.ETag,
-                                entry is not null, cancellationToken);
+                                entry is not null, cancellationToken, File.GetLastWriteTimeUtc(source.SafeFileHandle));
                         }
                         catch (HttpRequestException error) when (error.StatusCode is not null)
                         {
@@ -594,6 +625,7 @@ public sealed class SyncEngine : IDisposable
                             throw new IOException("The remote file changed before the upload could be confirmed.");
                         // The confirmed remote version survives a deferred local metadata update.
                         State.Complete(path, localHash, content.ETag, LocalFileId(path));
+                        await RepairModifiedAsync(path, localHash, content.Modified, cancellationToken);
                         cloud?.MarkInSync(remotePath, content.ETag, localHash, cloudInfo.IsPinned);
                         uploaded++;
                         log?.Invoke($"Uploaded: {path}");

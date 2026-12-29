@@ -34,6 +34,9 @@ class RepositoryTest {
     private lateinit var server: MockWebServer
     private lateinit var connectionId: String
     private val files = ConcurrentHashMap<String, Pair<String, String>>()
+    private val modified = ConcurrentHashMap<String, Long>()
+    private val dateFormat = java.time.format.DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", java.util.Locale.US)
+        .withZone(java.time.ZoneOffset.UTC)
     private val requests = mutableListOf<String>()
     @Volatile private var rejectUploads = false
     @Volatile private var failDownloads = false
@@ -64,7 +67,9 @@ class RepositoryTest {
                     }
                     "GET" -> if (failDownloads || path == failedPath) MockResponse().setResponseCode(503)
                         else if (current == null) MockResponse().setResponseCode(404)
-                        else MockResponse().setHeader("ETag", current.second).setBody(if (shortBody) current.first.take(3) else current.first)
+                        else MockResponse().setHeader("ETag", current.second).setBody(if (shortBody) current.first.take(3) else current.first).apply {
+                            modified[path]?.let { setHeader("Last-Modified", dateFormat.format(java.time.Instant.ofEpochMilli(it))) }
+                        }
                     "PUT" -> {
                         if (deferred) return MockResponse().setResponseCode(202)
                         val precondition = request.getHeader("If-Match")
@@ -74,6 +79,10 @@ class RepositoryTest {
                             val body = request.body.readUtf8()
                             val etag = "\"${UUID.randomUUID()}\""
                             files[path] = body to etag
+                            request.getHeader("Last-Modified")?.let {
+                                modified[path] = java.time.ZonedDateTime.parse(it, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                                    .toInstant().toEpochMilli()
+                            }
                             MockResponse().setResponseCode(201).setHeader("ETag", etag)
                         }
                     }
@@ -110,8 +119,49 @@ class RepositoryTest {
             val href = server.url("/").newBuilder().addPathSegment(path).build().encodedPath
             """<d:response><d:href>$href</d:href><d:propstat><d:prop><d:resourcetype/>
                 <d:getetag>${file.second.replace("\"", "&quot;")}</d:getetag><d:getcontentlength>${file.first.toByteArray().size}</d:getcontentlength>
+                ${modified[path]?.let { "<d:getlastmodified>${dateFormat.format(java.time.Instant.ofEpochMilli(it))}</d:getlastmodified>" }.orEmpty()}
                 </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
         } + "</d:multistatus>")
+
+    @Test fun uploadDateSurvivesPendingQueueAndRestart() = runBlocking(Dispatchers.IO) {
+        val date = java.time.Instant.parse("2001-02-03T04:05:06.789Z").toEpochMilli()
+        val source = File(context.filesDir, "date-source").apply { writeText("queued bytes"); setLastModified(date) }
+        val id = repository.importFile(connectionId, "", "dated.txt", source)
+        rejectUploads = true
+        assertFalse(repository.sync())
+        val pending = database.dao().documentOperations(id).single()
+        assertEquals(date, File(context.filesDir, "pending/${pending.payload}").lastModified())
+        repository = Repository(context, database, CredentialVault(context))
+        rejectUploads = false
+        assertTrue(repository.sync())
+        assertEquals(date / 1000 * 1000, modified["dated.txt"])
+        assertEquals(date / 1000 * 1000, repository.cachedFile(id).modified())
+        assertTrue(database.dao().documentOperations(id).isEmpty())
+    }
+
+    @Test fun cleanCacheDatesAreRepairedButDifferentContentsAreUntouched() = runBlocking(Dispatchers.IO) {
+        val date = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        files["dated.txt"] = "server bytes" to "\"base\""
+        modified["dated.txt"] = date
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "dated.txt")!!.id
+        assertEquals(date, repository.cachedFile(id).modified())
+        val file = File(context.filesDir, "content/$id")
+        file.setLastModified(System.currentTimeMillis())
+        assertTrue(repository.sync())
+        assertEquals(date, file.lastModified())
+        modified["dated.txt"] = date + 86400000
+        assertTrue(repository.sync())
+        assertEquals(date + 86400000, file.lastModified())
+        file.writeText("different local bytes")
+        val edited = date + 172800000
+        file.setLastModified(edited)
+        assertFalse(repository.sync())
+        assertEquals(edited, file.lastModified())
+        assertEquals("different local bytes", file.readText())
+        assertEquals("server bytes", files["dated.txt"]!!.first)
+        assertFalse(requests.any { it.startsWith("PUT ") })
+    }
 
     @Test fun readAfterDiscard() = runBlocking(Dispatchers.IO) {
         files["note"] = "long original data" to "\"base\""
