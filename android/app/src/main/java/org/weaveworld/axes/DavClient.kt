@@ -12,11 +12,15 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.File
 import java.io.IOException
 import java.time.ZonedDateTime
+import java.time.Instant
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class DavEntry(val path: String, val directory: Boolean, val etag: String?, val size: Long, val modified: Long)
 data class DavListing(val entries: List<DavEntry>, val deleted: Set<String>, val token: String?, val full: Boolean)
+data class DavDownload(val etag: String?, val modified: Long)
 class DavException(val status: Int, message: String) : IOException("HTTP $status: $message")
 
 /** A connection is confined to its configured DAV root; credentials never follow redirects. */
@@ -104,20 +108,27 @@ class DavClient(url: String, private val username: String, private val password:
         }
     }
 
-    fun download(path: String, target: File, etag: String? = null, size: Long = -1): String? {
-        http.newCall(request(path).get().build()).execute().use {
+    fun download(path: String, target: File, etag: String? = null, size: Long = -1): DavDownload {
+        val download = request(path)
+        if (etag != null && !etag.startsWith("W/")) download.header("If-Match", etag)
+        http.newCall(download.get().build()).execute().use {
             if (it.code != 200 || it.header("Content-Range") != null) throw DavException(it.code, "Download failed")
             val tag = it.header("ETag")
             val bytes = it.body!!.byteStream().use { input -> target.outputStream().use(input::copyTo) }
             if (size >= 0 && (tag == null || tag == etag) && bytes != size)
                 throw IOException("Download length differs from the DAV listing for $path")
-            return tag
+            val modified = it.header("Last-Modified")?.let { date -> runCatching {
+                ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+            }.getOrNull() } ?: 0
+            if (modified > 0) check(target.setLastModified(modified)) { "Cannot preserve download date" }
+            return DavDownload(tag, modified)
         }
     }
 
     fun upload(path: String, source: File, etag: String?): String? {
         require(etag == null || (!etag.startsWith("W/") && etag.startsWith('"'))) { "Server must supply a strong ETag to replace a file" }
         http.newCall(request(path).header(if (etag == null) "If-None-Match" else "If-Match", etag ?: "*")
+            .header("Last-Modified", HTTP_DATE.format(Instant.ofEpochMilli(source.lastModified())))
             .put(source.asRequestBody()).build()).execute().use {
             if (it.code !in listOf(200, 201, 204)) throw DavException(it.code, "Upload not confirmed")
             return it.header("ETag")
@@ -225,6 +236,7 @@ class DavClient(url: String, private val username: String, private val password:
     }
 
     companion object {
+        private val HTTP_DATE = DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
         private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .connectTimeout(15, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).callTimeout(5, TimeUnit.MINUTES).build()
         private val XML = okhttp3.MediaType.Companion.run { "application/xml; charset=utf-8".toMediaType() }

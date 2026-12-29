@@ -3,8 +3,12 @@ package org.weaveworld.axes
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.Build
+import android.os.Environment
+import android.content.pm.PackageManager
 import android.provider.DocumentsContract
 import android.util.AtomicFile
+import android.system.Os
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
@@ -13,6 +17,7 @@ import java.security.MessageDigest
 
 /** A cache entry can live privately or in the user-selected, shared offline folder. */
 class CachedContent(private val context: Context, val uri: Uri) {
+    val canSetModified: Boolean get() = uri.scheme == "file" || hasSharedDateAccess(context)
     fun open(): ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r")
         ?: throw FileNotFoundException(uri.toString())
     fun inputStream(): InputStream = context.contentResolver.openInputStream(uri)
@@ -35,9 +40,45 @@ class CachedContent(private val context: Context, val uri: Uri) {
         return true
     }
     fun length(): Long = open().use { it.statSize }
+    fun modified(): Long = if (uri.scheme == "file") File(uri.path!!).lastModified() else
+        context.contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)!!.use {
+            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0
+        }
+
+    fun repairModified(modified: Long, hash: String): Boolean {
+        if (modified <= 0 || this.modified() == modified) return true
+        if (!canSetModified) return false
+        context.contentResolver.openFileDescriptor(uri, "rw")!!.use { descriptor ->
+            // Hash and update the same open file, even if its pathname is replaced by another app.
+            val file = File("/proc/self/fd/${descriptor.fd}")
+            val before = file.lastModified()
+            val length = Os.fstat(descriptor.fileDescriptor).st_size
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            var offset = 0L
+            while (true) {
+                val count = Os.pread(descriptor.fileDescriptor, buffer, 0, buffer.size, offset)
+                if (count <= 0) break
+                digest.update(buffer, 0, count); offset += count
+            }
+            if (digest.digest().joinToString("") { "%02x".format(it) } != hash || file.lastModified() != before ||
+                Os.fstat(descriptor.fileDescriptor).st_size != length) return false
+            check(file.setLastModified(modified)) { "Storage cannot preserve the file's modification date" }
+        }
+        return true
+    }
+
+    companion object {
+        fun hasSharedDateAccess(context: Context): Boolean = if (Build.VERSION.SDK_INT >= 30)
+            Environment.isExternalStorageManager() else
+            context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+
     fun copyTo(destination: File, overwrite: Boolean = false): File {
         check(overwrite || !destination.exists()) { "Destination already exists" }
         inputStream().use { input -> destination.outputStream().use(input::copyTo) }
+        val modified = modified()
+        if (modified > 0) check(destination.setLastModified(modified)) { "Cannot preserve copied file date" }
         return destination
     }
 }
@@ -126,6 +167,7 @@ class OfflineCache(private val context: Context) {
             return
         }
         val hash = sha256(source)
+        val modified = source.lastModified()
         val recovery = File(privateDirectory, document.id)
         if (source != recovery) check(source.renameTo(recovery)) { "Cannot retain complete offline write" }
         var entry = files.optJSONObject(document.id)
@@ -165,6 +207,8 @@ class OfflineCache(private val context: Context) {
             }
         }
         if (!entry.has("writing") && entry.optString("hash") == hash) {
+            val cached = content(document.id)
+            if (cached.canSetModified) check(cached.repairModified(modified, hash)) { "Offline file changed while preserving its date" }
             recovery.delete(); return
         }
         // Preserve the complete private staging file until the shared write and its checksum are committed.
@@ -173,6 +217,8 @@ class OfflineCache(private val context: Context) {
             recovery.inputStream().use { it.copyTo(output) }
         }
         check(sha256(CachedContent(context, Uri.parse(entry.getString("uri")))) == hash) { "Cannot verify shared offline file" }
+        val cached = CachedContent(context, Uri.parse(entry.getString("uri")))
+        if (cached.canSetModified) check(cached.repairModified(modified, hash)) { "Offline file changed while preserving its date" }
         entry.put("hash", hash).remove("writing"); save()
         recovery.delete()
     }

@@ -126,6 +126,11 @@ location when running an unpacked build. The installer provides a stable locatio
    Upload snapshots are checked against their saved hash before transmission. A changed ETag with unchanged
    content does not conflict with a local edit when the baseline hash is known.
    Whole-file downloads reject partial responses and inconsistent lengths. A listing must succeed before its paths are reconciled.
+   Upload snapshots retain the source file's modified date across retries and restarts. PUT sends it as a UTC
+   `Last-Modified` header with second precision; preserving it remotely requires a server that accepts this upload hint.
+   Downloads retain the date returned with their bytes. Clean local copies with matching contents can have their
+   dates repaired to the server's date, including server-side touches, without uploading unchanged content.
+   Changed local content keeps its own date. Dates previously lost on the server cannot be reconstructed.
    New or edited children restore missing parents. Folder creation runs parent first and removal runs child first.
    A Depth:0 PROPFIND discovers capabilities without enumerating folder members. Servers advertising
    `sync-collection` use an initial REPORT snapshot and then incremental reports per folder.
@@ -169,7 +174,7 @@ location when running an unpacked build. The installer provides a stable locatio
 3. WebDAV DELETE is recursive. Axes requests an exclusive, infinite-depth write lock on the remote folder,
    checks for children including exclusions with an unfiltered Depth:1 PROPFIND, then sends DELETE with the lock
    token. Servers must enforce the lock and the If header. If locking is unavailable, Axes leaves the folder
-   on the server and reports the error. Timestamp preservation, directory metadata, ACLs, case-only renames and
+   on the server and reports the error. Directory metadata, ACLs, case-only renames and
    alternative authentication methods are outside this stage.
 4. Symbolic links and junctions inside the sync folder are skipped, including their children. Existing remote copies,
    baselines and pending operations for those paths are retained. Cloud Files placeholders synchronize normally,
@@ -212,7 +217,9 @@ stores for regular user connections. Development settings do not replace them.
 
 These are opt-in executable checks, separate from the loopback test suite. They create unique remote test folders
 and deliberately edit/delete files only inside those folders. They leave the folders and JSON reports for inspection.
-The live tools use anonymous access; run them against a development endpoint that permits it.
+The native Windows checks use anonymous access; run them against a development endpoint that permits it.
+The WebDAV checks also accept `AXES_TEST_DAV_USERNAME` and `AXES_TEST_DAV_PASSWORD` environment variables
+for HTTPS endpoints. Pass `--preserve-dates` after their URL to check a server that accepts `Last-Modified` on PUT.
 Reports and logs include the configured server URL and local paths. Keep generated artifacts private or redact them
 before sharing; the `windows/artifacts` directory is gitignored.
 
@@ -225,6 +232,7 @@ before sharing; the `windows/artifacts` directory is gitignored.
 1. WebDAV checks cover uploads/downloads, incremental reports and token persistence across restart when supported,
    edits on both sides, stale conditional writes, conflicts, deletions,
    offline restart, lost upload responses, nested Unicode names and exact binary content.
+   Optional date checks cover upload/download preservation and repairing identical local contents without an upload.
    Reports are written to `windows/artifacts/webdav-checks/*.json`.
 2. Windows checks use the real Cloud Files driver and Windows Credential Manager. They verify metadata-only
    placeholders, repeated polling without hydration, file/folder policies, ordinary file opening, dirty-file protection,

@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Build
+import android.provider.Settings
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.text.format.Formatter
@@ -41,6 +43,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -94,6 +98,8 @@ class MainActivity : ComponentActivity() {
         var remove by remember { mutableStateOf<Connection?>(null) }
         var export by remember { mutableStateOf<Document?>(null) }
         var offlineFolder by remember { mutableStateOf(false) }
+        var dateAccessDialog by remember { mutableStateOf(false) }
+        var sharedDateAccess by remember { mutableStateOf(CachedContent.hasSharedDateAccess(this@MainActivity)) }
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
         val connection = connections.firstOrNull { it.id == connectionId }
@@ -103,6 +109,17 @@ class MainActivity : ComponentActivity() {
                 snackbar.showSnackbar(e.message ?: "Operation failed")
             }
         } }
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+            sharedDateAccess = CachedContent.hasSharedDateAccess(this@MainActivity)
+        }
+        val dateAccessSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            sharedDateAccess = CachedContent.hasSharedDateAccess(this@MainActivity)
+            if (sharedDateAccess) run { repository.sync() }
+        }
+        val legacyDateAccess = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            sharedDateAccess = granted
+            if (granted) run { repository.sync() }
+        }
         LaunchedEffect(connections.map(Connection::id)) {
             if (connections.none { it.id == connectionId }) { connectionId = connections.firstOrNull()?.id.orEmpty(); path = "" }
         }
@@ -115,12 +132,19 @@ class MainActivity : ComponentActivity() {
                 val destinationConnection = connection.id
                 val destinationPath = path
                 withContext(Dispatchers.IO) {
-                    val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                        if (it.moveToFirst()) it.getString(0) else null
+                    var modified = 0L
+                    val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)?.use {
+                        if (!it.moveToFirst()) null else {
+                            val column = it.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                            if (column >= 0 && !it.isNull(column)) modified = it.getLong(column)
+                            it.getString(0)
+                        }
                     } ?: "Uploaded file"
                     val temporary = File.createTempFile("import", ".upload", cacheDir)
                     try {
                         contentResolver.openInputStream(uri)!!.use { input -> temporary.outputStream().use(input::copyTo) }
+                        if (modified > 0) check(temporary.setLastModified(modified)) { "Cannot preserve imported file date" }
                         repository.importFile(destinationConnection, destinationPath, name, temporary)
                     } finally { temporary.delete() }
                 }
@@ -262,6 +286,10 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.width(8.dp))
                         Text("Sync offline changes")
                     }
+                    if (tab == 1 && repository.offline.root != null && !sharedDateAccess)
+                        TextButton(onClick = { dateAccessDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Preserve shared-file dates")
+                        }
                     OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                         placeholder = { Text("Filter files") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true,
                         shape = RoundedCornerShape(14.dp))
@@ -383,6 +411,19 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(24.dp))
             }
         } }
+        if (dateAccessDialog) AlertDialog(onDismissRequest = { dateAccessDialog = false },
+            title = { Text("Preserve shared-file dates") }, text = {
+                Text("Android's All files access allows Axes to preserve and repair shared-file dates. " +
+                    "It grants access to shared storage beyond your offline folder. " +
+                    "Folder access alone still allows synchronization and keeps dates in Axes metadata.")
+            }, confirmButton = { TextButton(onClick = {
+                dateAccessDialog = false
+                if (Build.VERSION.SDK_INT >= 30) dateAccessSettings.launch(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")))
+                else legacyDateAccess.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }) { Text("Allow file access") } }, dismissButton = {
+                TextButton(onClick = { dateAccessDialog = false }) { Text("Not now") }
+            })
         if (offlineFolder) AlertDialog(onDismissRequest = { offlineFolder = false }, title = { Text("Shared offline folder") },
             text = { Column { Text(if (repository.offline.root == null)
                 "Create or select Axes in Internal storage. Kept-offline files will move there, grouped by connection, and stay synchronized. In VLC, browse Internal storage → Axes and add a folder to favourites, or files to a playlist."

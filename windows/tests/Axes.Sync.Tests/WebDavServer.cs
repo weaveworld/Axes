@@ -11,8 +11,9 @@ namespace Axes.Sync.Tests;
 internal sealed record ServerFile(string Content)
 {
     public string ETag { get; } = $"\"{Guid.NewGuid():N}\"";
+    public DateTimeOffset? Modified { get; init; }
 }
-internal sealed record ServerEntry(bool IsDirectory, string? ETag, long? Length);
+internal sealed record ServerEntry(bool IsDirectory, string? ETag, long? Length, DateTimeOffset? Modified);
 
 // Test-only loopback server: exercises real HTTP, XML, conditional requests and dropped connections.
 internal sealed class WebDavServer : IAsyncDisposable
@@ -34,6 +35,9 @@ internal sealed class WebDavServer : IAsyncDisposable
     private readonly ConcurrentDictionary<string, (string Folder, Dictionary<string, ServerEntry> Entries)> snapshots = [];
     public bool FailListing { get; set; }
     public bool FailPut { get; set; }
+    public DateTimeOffset? DefaultModified { get; set; }
+    public bool OmitGetModified { get; set; }
+    public Action<string, string?, string?>? UploadedDate { get; set; }
     public bool DropPutResponse { get; set; }
     public bool PartialDownload { get; set; }
     public bool TruncateDownload { get; set; }
@@ -153,7 +157,8 @@ internal sealed class WebDavServer : IAsyncDisposable
                         old = new Dictionary<string, ServerEntry>(saved.Entries, StringComparer.Ordinal);
                     }
                     var current = children.ToDictionary(c => c.Path, c => new ServerEntry(c.Directory, c.ETag,
-                        c.Directory ? null : Encoding.UTF8.GetByteCount(Files[c.Path].Content)), StringComparer.Ordinal);
+                        c.Directory ? null : Encoding.UTF8.GetByteCount(Files[c.Path].Content),
+                        c.Directory ? null : Files[c.Path].Modified), StringComparer.Ordinal);
                     var changes = current.Keys.Union(old.Keys).Where(p =>
                         !current.TryGetValue(p, out var value) || old.GetValueOrDefault(p) != value)
                         .OrderBy(p => p, StringComparer.Ordinal).ToArray();
@@ -189,6 +194,8 @@ internal sealed class WebDavServer : IAsyncDisposable
                                     new XElement(dav + "report", new XElement(dav + "sync-collection")))) : null,
                             child.Directory ? null : new XElement(dav + "getcontentlength",
                                 Encoding.UTF8.GetByteCount(Files[child.Path].Content)),
+                            child.Directory || Files[child.Path].Modified is null ? null : new XElement(dav + "getlastmodified",
+                                Files[child.Path].Modified!.Value.UtcDateTime.ToString("R")),
                             child.ETag is null ? null : new XElement(dav + "getetag", child.ETag)),
                             new XElement(dav + "status", "HTTP/1.1 200 OK"))))));
                 foreach (var deleted in removed)
@@ -244,7 +251,12 @@ internal sealed class WebDavServer : IAsyncDisposable
                     return;
                 }
                 using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
-                Files[path] = new ServerFile(await reader.ReadToEndAsync());
+                var modified = context.Request.Headers.LastModified.ToString();
+                UploadedDate?.Invoke(path, modified, context.Request.Headers["X-OC-Mtime"].ToString());
+                Files[path] = new ServerFile(await reader.ReadToEndAsync())
+                {
+                    Modified = DateTimeOffset.TryParse(modified, out var date) ? date : DefaultModified
+                };
                 if (DropPutResponse)
                 {
                     DropPutResponse = false;
@@ -290,6 +302,8 @@ internal sealed class WebDavServer : IAsyncDisposable
                 }
                 if (!OmitETags && !OmitGetETag)
                     context.Response.Headers.ETag = (WeakETags ? "W/" : "") + file.ETag;
+                if (!OmitGetModified && file.Modified is not null)
+                    context.Response.Headers.LastModified = file.Modified.Value.UtcDateTime.ToString("R");
                 if (PartialDownload)
                 {
                     context.Response.StatusCode = 206;

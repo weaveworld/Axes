@@ -34,6 +34,100 @@ public sealed class SyncTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task UploadDateSurvivesQueueAndRestartAtHttpPrecision()
+    {
+        var date = DateTimeOffset.Parse("2001-02-03T09:35:06.789+05:30");
+        var path = Path.Combine(localFolder, "dated.txt");
+        File.WriteAllText(path, "original bytes");
+        File.SetLastWriteTimeUtc(path, date.UtcDateTime);
+        server.FailPut = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        var payload = engine.State.ReadPending()["dated.txt"].Payload!;
+        Assert.Equal(date.UtcDateTime, File.GetLastWriteTimeUtc(payload));
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+        server.FailPut = false;
+        server.UploadedDate = (_, modified, nextcloud) =>
+        {
+            Assert.Equal("Sat, 03 Feb 2001 04:05:06 GMT", modified);
+            Assert.True(string.IsNullOrEmpty(nextcloud));
+        };
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        var expected = DateTimeOffset.FromUnixTimeSeconds(date.ToUnixTimeSeconds());
+        Assert.Equal(expected, server.Files["dated.txt"].Modified);
+        Assert.Equal(expected.UtcDateTime, File.GetLastWriteTimeUtc(path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DownloadsAndReplacementsPreserveServerDates(bool omitGetModified)
+    {
+        var date = DateTimeOffset.Parse("2001-02-03T04:05:06Z");
+        server.OmitGetModified = omitGetModified;
+        server.Files["dated.txt"] = new ServerFile("first") { Modified = date };
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        var path = Path.Combine(localFolder, "dated.txt");
+        Assert.Equal(date.UtcDateTime, File.GetLastWriteTimeUtc(path));
+        server.Files["dated.txt"] = new ServerFile("second") { Modified = date.AddDays(1) };
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Downloaded);
+        Assert.Equal("second", File.ReadAllText(path));
+        Assert.Equal(date.AddDays(1).UtcDateTime, File.GetLastWriteTimeUtc(path));
+    }
+
+    [Fact]
+    public async Task MatchingContentsRepairExistingDatesAndRemoteTouches()
+    {
+        var date = DateTimeOffset.Parse("2001-02-03T04:05:06Z");
+        server.Files["dated.txt"] = new ServerFile("same bytes") { Modified = date };
+        await engine.SyncOnceAsync();
+        var path = Path.Combine(localFolder, "dated.txt");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+        server.Requests.Clear();
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal(date.UtcDateTime, File.GetLastWriteTimeUtc(path));
+        Assert.DoesNotContain("GET dated.txt", server.Requests);
+        Assert.DoesNotContain("PUT dated.txt", server.Requests);
+        server.Files["dated.txt"] = new ServerFile("same bytes") { Modified = date.AddDays(1) };
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal(date.AddDays(1).UtcDateTime, File.GetLastWriteTimeUtc(path));
+        server.Requests.Clear();
+        server.Files["dated.txt"] = server.Files["dated.txt"] with { Modified = date.AddDays(2) };
+        Assert.Equal(new SyncResult(0, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Equal(date.AddDays(2).UtcDateTime, File.GetLastWriteTimeUtc(path));
+        Assert.DoesNotContain("GET dated.txt", server.Requests);
+        Assert.DoesNotContain("PUT dated.txt", server.Requests);
+    }
+
+    [Fact]
+    public async Task DateRepairDoesNotStampAnEditMadeAfterTheLocalScan()
+    {
+        var date = DateTimeOffset.Parse("2001-02-03T04:05:06Z");
+        server.Files["dated.txt"] = new ServerFile("same bytes") { Modified = date };
+        await engine.SyncOnceAsync();
+        var path = Path.Combine(localFolder, "dated.txt");
+        var edited = date.AddYears(10).UtcDateTime;
+        server.DuringListing = () => { File.WriteAllText(path, "new edit"); File.SetLastWriteTimeUtc(path, edited); };
+        await engine.SyncOnceAsync();
+        Assert.Equal("new edit", File.ReadAllText(path));
+        Assert.Equal(edited, File.GetLastWriteTimeUtc(path));
+        Assert.Equal("same bytes", server.Files["dated.txt"].Content);
+    }
+
+    [Fact]
+    public async Task EditDuringUploadKeepsItsOwnModificationDate()
+    {
+        var path = Path.Combine(localFolder, "dated.txt");
+        File.WriteAllText(path, "staged");
+        File.SetLastWriteTimeUtc(path, DateTimeOffset.Parse("2001-02-03T04:05:06Z").UtcDateTime);
+        var edited = DateTimeOffset.Parse("2011-02-03T04:05:06Z").UtcDateTime;
+        server.BeforePut = _ => { File.WriteAllText(path, "later edit"); File.SetLastWriteTimeUtc(path, edited); };
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Equal("staged", server.Files["dated.txt"].Content);
+        Assert.Equal(edited, File.GetLastWriteTimeUtc(path));
+    }
+
+    [Fact]
     public async Task DeleteRechecksChildrenUnderLockAndReleasesItOnFailure()
     {
         server.Directories["folder"] = 0;

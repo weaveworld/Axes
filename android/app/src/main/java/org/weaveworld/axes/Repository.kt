@@ -74,6 +74,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                     val payload = File(payloads, operation.payload!!)
                     check(payload.exists() && sha256(payload) == document.contentHash) { "Pending local content is damaged" }
                     payload.copyTo(privateFile)
+                    check(privateFile.setLastModified(payload.lastModified())) { "Cannot restore pending file date" }
                 }
                 if ((document.pinned || offline.sharedUri(document.id) != null) && privateFile.exists())
                     offline.replace(dao.document(document.id)!!, connection, privateFile)
@@ -217,10 +218,14 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             check(sha256(payload) == document.contentHash) { "Pending local content is damaged" }
             val temporary = File(content, "$id.repair")
             payload.copyTo(temporary, overwrite = true)
+            check(temporary.setLastModified(payload.lastModified())) { "Cannot restore pending file date" }
             offline.replace(document, dao.connection(document.connectionId)!!, temporary)
             file = offline.content(id)
         }
         if (file.exists() && (document.dirty || !document.remote || !document.stale && document.contentEtag == document.etag)) {
+            if (!document.dirty && document.remote && document.contentHash != null && document.etag != null &&
+                !document.etag.startsWith("W/") && file.canSetModified)
+                check(file.repairModified(document.modified, document.contentHash)) { "Cached file changed while repairing its date" }
             dao.put(document.copy(cached = true, accessed = System.currentTimeMillis()))
             return file
         }
@@ -229,12 +234,18 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         val previousBusy = busy.value
         busy.value = "Downloading ${document.name}"
         try {
-            val tag = DavClient(connection.url, connection.username, vault.password(connection.id))
+            val downloaded = DavClient(connection.url, connection.username, vault.password(connection.id))
                 .download(document.path, temporary, document.etag, document.size)
+            val tag = downloaded.etag
+            val modified = downloaded.modified.takeIf { it > 0 } ?: document.modified.takeIf {
+                tag != null && tag == document.etag && !tag.startsWith("W/")
+            } ?: 0
+            if (modified > 0) check(temporary.setLastModified(modified)) { "Cannot preserve download date" }
             offline.replace(document, connection, temporary)
             file = offline.content(id)
             dao.put(document.copy(cached = true, contentEtag = tag ?: document.etag, etag = tag ?: document.etag,
-                contentHash = sha256(file), size = file.length(), accessed = System.currentTimeMillis(), stale = false, error = null))
+                contentHash = sha256(file), size = file.length(), modified = modified,
+                accessed = System.currentTimeMillis(), stale = false, error = null))
         } catch (e: Exception) {
             // An existing cached version remains usable while offline, even if metadata is newer.
             if (file.exists() && allowStale) {
@@ -439,19 +450,21 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     private fun stage(document: Document, source: File, etag: String?, hash: String?, publish: Boolean = true) {
         val payload = File(payloads, UUID.randomUUID().toString())
         source.copyTo(payload)
+        check(payload.setLastModified(source.lastModified())) { "Cannot preserve upload date" }
         val replaced = dao.documentOperations(document.id).filter { it.kind == "UPLOAD" }
         db.runInTransaction {
             replaced.forEach {
                 dao.removeOperation(it.id)
             }
             dao.put(document.copy(cached = true, dirty = true, contentEtag = etag, contentHash = sha256(payload),
-                size = payload.length(), modified = System.currentTimeMillis(), stale = false, error = null))
+                size = payload.length(), modified = payload.lastModified(), stale = false, error = null))
             dao.put(Operation(UUID.randomUUID().toString(), document.id, document.connectionId, "UPLOAD", document.path,
                 payload = payload.name, baseEtag = etag, baseHash = hash))
         }
         // Commit the immutable payload first. A crash before cache replacement can be repaired from the queue.
         val temporary = File(content, "${document.id}.staged")
         payload.copyTo(temporary, overwrite = true)
+        check(temporary.setLastModified(payload.lastModified())) { "Cannot preserve staged file date" }
         check(temporary.renameTo(File(content, document.id))) { "Cannot save local edit" }
         replaced.forEach { File(payloads, it.payload!!).delete() }
         if (publish) offline.replace(dao.document(document.id)!!, dao.connection(document.connectionId)!!, File(content, document.id))
@@ -568,6 +581,19 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                             }
                         }
                         val failed = dao.operations(connection.id).firstOrNull { it.error != null }
+                        for (document in dao.documents(connection.id).filter {
+                            it.cached && !it.directory && !it.dirty && it.remote && !it.stale && it.contentHash != null &&
+                                it.etag != null && !it.etag.startsWith("W/") && it.contentEtag == it.etag
+                        }) gate.withLock {
+                            val current = dao.document(document.id)
+                            if (current != null && !current.dirty && current.remote && !current.stale &&
+                                current.contentEtag == current.etag && current.contentHash == document.contentHash) {
+                                val cached = offline.content(current.id)
+                                if (cached.exists() && cached.canSetModified) check(cached.repairModified(current.modified, current.contentHash!!)) {
+                                    "Cached file changed while repairing its date: ${current.path}"
+                                }
+                            }
+                        }
                         val error = failed?.let { "${it.path}: ${it.error}" } ?: pinFailure
                         if (error == null) dao.synced(connection.id, System.currentTimeMillis())
                         else dao.syncFailed(connection.id, error)
@@ -628,7 +654,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                     val remote = File(payloads, "${operation.id}.remote")
                     try {
                         tag = if (actual == null) null else
-                            client.download(operation.path, remote, actual.etag, actual.size) ?: actual.etag
+                            client.download(operation.path, remote, actual.etag, actual.size).etag ?: actual.etag
                         val remoteHash = if (actual == null) null else sha256(remote)
                         when {
                             remoteHash == hash -> Unit // A previous PUT succeeded before the process lost its response.
@@ -664,6 +690,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 }
                 val temporary = File(content, "${document.id}.staged")
                 payload.copyTo(temporary, overwrite = true)
+                check(temporary.setLastModified(payload.lastModified())) { "Cannot preserve uploaded file date" }
                 offline.replace(document, dao.connection(document.connectionId)!!, temporary)
                 // Only the PUT/GET response tag identifies these bytes; a later stat may describe someone else's edit.
                 db.runInTransaction {

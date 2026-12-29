@@ -13,7 +13,7 @@ namespace Axes.Sync;
 
 public sealed record RemoteEntry(string Path, bool IsDirectory, string? ETag,
     long? Length = null, DateTimeOffset? Modified = null);
-public sealed record DownloadedFile(string Filename, string Hash, string? ETag);
+public sealed record DownloadedFile(string Filename, string Hash, string? ETag, DateTimeOffset? Modified = null);
 public sealed record RemoteListing(Dictionary<string, RemoteEntry> Entries, Dictionary<string, string?> Tokens);
 
 public sealed class FileTransfer(string action, string path, long? total)
@@ -317,10 +317,13 @@ public sealed class WebDavClient
             destination.Flush(true);
         }
         finally { transfers.TryRemove(transfer, out _); }
+        var modified = response.Content.Headers.LastModified;
+        if (modified is not null)
+            File.SetLastWriteTimeUtc(filename, modified.Value.UtcDateTime);
         await using var downloaded = File.OpenRead(filename);
         return new DownloadedFile(filename,
             Convert.ToHexString(await SHA256.HashDataAsync(downloaded, cancellationToken)),
-            response.Headers.ETag?.ToString() ?? request.Headers.IfMatch.SingleOrDefault()?.ToString());
+            response.Headers.ETag?.ToString() ?? request.Headers.IfMatch.SingleOrDefault()?.ToString(), modified);
     }
 
     public async Task CreateDirectoryAsync(string path, CancellationToken cancellationToken)
@@ -382,7 +385,7 @@ public sealed class WebDavClient
     }
 
     public async Task UploadAsync(string path, Stream source, string? etag, bool exists,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, DateTimeOffset? modified = null)
     {
         if (exists && (etag is null || etag.StartsWith("W/", StringComparison.Ordinal)))
             throw new IOException("A strong ETag is required to safely overwrite a remote file.");
@@ -395,6 +398,8 @@ public sealed class WebDavClient
             request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
         var transfer = new FileTransfer("Uploading", path, source.Length);
         request.Content = new UploadContent(source, transfer);
+        if (modified is not null)
+            request.Content.Headers.LastModified = modified.Value;
         transfers.TryAdd(transfer, 0);
         try
         {

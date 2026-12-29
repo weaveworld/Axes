@@ -14,6 +14,28 @@ class DavClientTest {
     @Before fun start() { server = MockWebServer(); server.start(); client = DavClient(server.url("/dav/").toString(), "", "") }
     @After fun stop() { server.shutdown() }
 
+    @Test fun uploadsAndDownloadsPreserveUtcDatesAtHttpPrecision() {
+        val source = File.createTempFile("axes", "upload")
+        val target = File.createTempFile("axes", "download")
+        val date = java.time.OffsetDateTime.parse("2001-02-03T09:35:06.789+05:30").toInstant().toEpochMilli()
+        try {
+            source.writeText("bytes"); assertTrue(source.setLastModified(date))
+            server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"one\""))
+            client.upload("dated.txt", source, null)
+            val upload = server.takeRequest()
+            assertEquals("Sat, 03 Feb 2001 04:05:06 GMT", upload.getHeader("Last-Modified"))
+            assertNull(upload.getHeader("X-OC-Mtime")); assertNull(upload.getHeader("X-Once-Modified"))
+            assertEquals("*", upload.getHeader("If-None-Match"))
+            assertEquals("bytes", upload.body.readUtf8())
+            server.enqueue(MockResponse().setBody("bytes").setHeader("ETag", "\"one\"")
+                .setHeader("Last-Modified", "Sat, 03 Feb 2001 04:05:06 GMT"))
+            val downloaded = client.download("dated.txt", target, "\"one\"", 5)
+            assertEquals(date / 1000 * 1000, downloaded.modified)
+            assertEquals(downloaded.modified, target.lastModified())
+            assertEquals("bytes", target.readText())
+        } finally { source.delete(); target.delete() }
+    }
+
     @Test fun initialAndIncrementalSyncPreserveExactNamesAndDeletions() {
         server.enqueue(MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d='DAV:'><d:sync-collection/></d:multistatus>"))
         server.enqueue(MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:">

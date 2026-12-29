@@ -29,6 +29,10 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
    The scan stays within the selected connection; resume a paused connection first. Uploads and conflicts use the
    durable transfer queue, including a background follow-up pass for newly created conflict copies.
    Missing local files never request server deletion; pinned files download again.
+   **Offline → Preserve shared-file dates** offers optional additional Android file access. With it, downloaded
+   files retain their server dates and Axes repairs dates of clean shared copies after verifying their contents.
+   Without it, folder access still permits synchronization and Axes retains remote dates in its metadata;
+   Android may assign the current date to physical shared files. The extra access can be revoked in Android Settings.
 5. Sync changes using RFC 6578 `sync-collection`, with token expiry recovery, pagination and a `PROPFIND`
    fallback, including servers that return HTML for unsupported REPORT requests. Incomplete listings fail
    before Room commits the collection's metadata snapshot and token together.
@@ -36,6 +40,10 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
    when it runs; use **Sync now** for immediate foreground synchronization.
    Pause takes effect before the next sync step; an already-started transfer or folder request finishes.
    Current cached files remain readable while a network transfer is running.
+7. Upload snapshots retain source modified dates across retries and restarts. PUT sends `Last-Modified` in UTC
+   with second precision; the server must support this upload hint to retain it. Downloads use the date returned
+   with their bytes. Clean private cache dates are repaired only against a verified matching version and hash.
+   Unsent edits keep their own dates. Dates already lost on the server cannot be reconstructed.
 
 Passwords are encrypted with an Android Keystore key. Credentials, database and private files are excluded
 from backup and device transfer. No development server address or password is included in the APK.
@@ -121,6 +129,9 @@ For live checks, put an **anonymous test server's** folder URL in `AXES_DEV_FOLD
 start an emulator/device that can reach it, and run `./build.ps1 -Live`. The test creates a uniquely named
 `axes-android-test-...` child folder and deletes only that folder afterward. It also checks the real Android
 document provider. Its address is passed as a runtime instrumentation argument, never compiled into an APK.
+When invoking `LiveDavTest` directly, `davUsername` and `davPassword` instrumentation arguments enable HTTPS
+authentication. Set `preserveDates=true` to check a server that accepts `Last-Modified` on PUT, download dates
+and safe repair of an identical cached copy. Keep credentials out of build output and test reports.
 
 ## Storage and conflict behavior
 
