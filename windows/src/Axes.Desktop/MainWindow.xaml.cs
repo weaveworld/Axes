@@ -383,6 +383,9 @@ public partial class MainWindow : Window
             TransferSize.Text = transfer.Total is { } total ?
                 $"{FormatSize(bytes)} of {FormatSize(total)}   ·   {TransferBar.Value:0}%" : FormatSize(bytes);
         }
+        if (status is { UploadBytesPerSecond: var speed } && (speed > 0 || transfer?.Action == "Uploading"))
+            TransferSize.Text += (TransferSize.Text.Length == 0 ? "" : "   ·   ") +
+                (speed >= 1048576 ? $"↑ {speed / 1048576:0} MB/s" : $"↑ {speed / 1024:0} KB/s");
         SyncButton.IsEnabled = PauseButton.IsEnabled = session is not null && status?.Phase != "Cannot start";
         KeepLocalButton.IsEnabled = FreeSpaceButton.IsEnabled = session?.Cloud is not null &&
             status?.Phase is not ("Starting" or "Cannot start");

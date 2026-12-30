@@ -44,7 +44,8 @@
           <StackPanel>
             <DockPanel>
               <TextBlock x:Name="TransferSize" DockPanel.Dock="Right" FontWeight="SemiBold"
-                         VerticalAlignment="Center" Foreground="#165C8B"/>
+                         VerticalAlignment="Center" Foreground="#165C8B"
+                         ToolTip="Upload speed totals all active uploads for this server."/>
               <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"
                          TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             </DockPanel>

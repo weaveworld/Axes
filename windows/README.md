@@ -58,8 +58,9 @@ dotnet run --project src/Axes.Desktop -c Release
    A left click on the tray icon shows or hides the window. Right click opens its menu.
    The tray badge indicates checking, syncing, pause or an error. Hover for totals across servers.
    The window shows the number of pending paths and the active transfer's filename and byte count. The progress bar shows
-   a percentage when the size is known. **Verify uploaded contents** checks a stored-resource SHA-256 checksum
-   returned by the server, or downloads the uploaded bytes to compare them. It is enabled for new and existing connections.
+   a percentage when the size is known. Rounded upload speed is sampled once per second in KB/s or MB/s and
+   totals concurrent uploads for the selected server. **Verify uploaded contents** checks a stored-resource SHA-256
+   checksum returned by the server, or downloads the uploaded bytes to compare them. It is enabled for new and existing connections.
    Disabling it avoids this extra download when the server returns a strong ETag; conditional writes remain enabled.
    A failed content check retains the pending bytes and waits for **Sync now** before another attempt.
    During discovery, the status shows the local file count/path and the server-check phase. New files are queued

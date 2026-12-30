@@ -859,9 +859,24 @@ public sealed partial class SyncTests : IAsyncLifetime
         Assert.Equal("sample", observed.Path);
         Assert.Equal(500000L, observed.Total);
         Assert.Equal(observed.Total, observed.Bytes);
+        Assert.Equal(500000L, client.UploadedBytes);
         Assert.Null(client.CurrentTransfer);
         server.TruncateDownload = true;
         await Assert.ThrowsAnyAsync<IOException>(() => client.DownloadAsync("sample", destination, null, default));
+        Assert.Null(client.CurrentTransfer);
+        Assert.Equal(500000L, client.UploadedBytes);
+    }
+
+    [Fact]
+    public async Task UploadByteCountIncludesAllConcurrentFiles()
+    {
+        var client = new WebDavClient(http, server.Root);
+        await Task.WhenAll(Enumerable.Range(0, 3).Select(async index =>
+        {
+            await using var source = new MemoryStream(new byte[128 * 1024]);
+            await client.UploadAsync($"sample-{index}", source, null, false, default);
+        }));
+        Assert.Equal(3 * 128 * 1024, client.UploadedBytes);
         Assert.Null(client.CurrentTransfer);
     }
 

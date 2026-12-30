@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using Axes.Sync;
@@ -6,7 +7,8 @@ using Axes.Sync;
 namespace Axes.Windows;
 
 public sealed record SessionStatus(string Phase, DateTimeOffset? LastSync = null,
-    SyncResult? Result = null, int Pending = 0, string? Error = null, FileTransfer? Transfer = null);
+    SyncResult? Result = null, int Pending = 0, string? Error = null, FileTransfer? Transfer = null,
+    double UploadBytesPerSecond = 0);
 
 public sealed class SyncSession : IAsyncDisposable
 {
@@ -18,17 +20,31 @@ public sealed class SyncSession : IAsyncDisposable
     public ConnectionProfile Profile { get; }
     private WebDavClient? remote;
     private readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
+    private long speedSampleAt = Stopwatch.GetTimestamp();
+    private long speedSampleBytes;
+    private double uploadSpeed;
     public SessionStatus Status
     {
         get
         {
             lock (wake)
             {
+                // Sample cumulative bytes so files finishing between UI refreshes still contribute to the total rate.
+                var now = Stopwatch.GetTimestamp();
+                var seconds = Stopwatch.GetElapsedTime(speedSampleAt, now).TotalSeconds;
+                if (seconds >= 1)
+                {
+                    var sent = remote?.UploadedBytes ?? 0;
+                    uploadSpeed = (sent - speedSampleBytes) / seconds;
+                    speedSampleBytes = sent;
+                    speedSampleAt = now;
+                }
                 var current = Volatile.Read(ref status);
                 var transfer = remote?.CurrentTransfer;
                 var phase = transfer?.Action ?? (current.Phase == "Up to date" && queued.Count > 0 ?
                     "Changes pending" : current.Phase);
-                return current with { Phase = phase, Pending = queued.Count, Transfer = transfer };
+                return current with { Phase = phase, Pending = queued.Count, Transfer = transfer,
+                    UploadBytesPerSecond = uploadSpeed };
             }
         }
     }

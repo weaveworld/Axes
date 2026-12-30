@@ -26,7 +26,7 @@ public sealed class FileTransfer(string action, string path, long? total)
     public long Bytes => Interlocked.Read(ref bytes);
 
     internal async Task CopyAsync(Stream source, Stream destination, CancellationToken cancellationToken,
-        TransferPolicy? policy = null)
+        TransferPolicy? policy = null, Action<int>? copied = null)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(65536);
         try
@@ -42,6 +42,7 @@ public sealed class FileTransfer(string action, string path, long? total)
                 }
                 await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
                 Interlocked.Add(ref bytes, count);
+                copied?.Invoke(count);
             }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
@@ -54,8 +55,10 @@ public sealed class WebDavClient
     // Explorer hydration can overlap a sync transfer on the same connection.
     private readonly ConcurrentDictionary<FileTransfer, byte> transfers = new();
     public FileTransfer? CurrentTransfer => transfers.IsEmpty ? null : transfers.Keys.FirstOrDefault();
+    private long uploadedBytes;
+    public long UploadedBytes => Interlocked.Read(ref uploadedBytes);
 
-    private sealed class UploadContent(Stream source, FileTransfer transfer) : HttpContent
+    private sealed class UploadContent(Stream source, FileTransfer transfer, Action<int> copied) : HttpContent
     {
         protected override bool TryComputeLength(out long length)
         {
@@ -64,10 +67,11 @@ public sealed class WebDavClient
         }
 
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context,
-            CancellationToken cancellationToken) => transfer.CopyAsync(source, stream, cancellationToken);
+            CancellationToken cancellationToken) =>
+            transfer.CopyAsync(source, stream, cancellationToken, copied: copied);
 
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-            transfer.CopyAsync(source, stream, CancellationToken.None);
+            transfer.CopyAsync(source, stream, CancellationToken.None, copied: copied);
     }
     public Uri Root { get; }
     public string Account { get; }
@@ -409,7 +413,7 @@ public sealed class WebDavClient
         else
             request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
         var transfer = new FileTransfer("Uploading", path, source.Length);
-        request.Content = new UploadContent(source, transfer);
+        request.Content = new UploadContent(source, transfer, count => Interlocked.Add(ref uploadedBytes, count));
         if (modified is not null)
             request.Content.Headers.LastModified = modified.Value;
         transfers.TryAdd(transfer, 0);
