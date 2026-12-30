@@ -106,7 +106,7 @@ public sealed class SyncSession : IAsyncDisposable
         {
             using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             {
-                Timeout = TimeSpan.FromMinutes(10)
+                Timeout = Timeout.InfiniteTimeSpan
             };
             SyncEngine? engine = null;
             try

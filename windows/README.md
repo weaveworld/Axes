@@ -61,6 +61,7 @@ dotnet run --project src/Axes.Desktop -c Release
    a percentage when the size is known. Rounded upload speed is sampled once per second in KB/s or MB/s and
    totals concurrent uploads for the selected server. **Verify uploaded contents** checks a stored-resource SHA-256
    checksum returned by the server, or downloads the uploaded bytes to compare them. It is enabled for new and existing connections.
+   Verification hashes the response stream without saving another complete local copy.
    Disabling it avoids this extra download when the server returns a strong ETag; conditional writes remain enabled.
    A failed content check retains the pending bytes and waits for **Sync now** before another attempt.
    During discovery, the status shows the local file count/path and the server-check phase. New files are queued
@@ -171,8 +172,12 @@ location when running an unpacked build. The installer provides a stable locatio
    using the same root; the database also rejects reassignment to a different remote URL or account.
 9. Up to three file transfers run concurrently, sharing a limit across connections and Explorer downloads.
    Database changes are serialized. New upload snapshots have a 16 GiB limit per volume and transfers keep a
-   1 GiB free-space reserve. Existing queued snapshots remain usable above the limit, so an upgrade can drain
-   a large backlog without discarding it. A file larger than the staging limit waits until the limit is raised.
+   1 GiB free-space reserve. Copies use at most 1 GiB per file and each worker's share of the staging budget.
+   Larger files, exhausted staging budgets and insufficient space for an extra copy use a read lock on the
+   original file instead. Writes and deletion of that file wait until the transfer finishes; its bytes are streamed
+   without a second complete local copy. The staging limit does not limit file size. Existing queued snapshots
+   remain usable above the limit, so an upgrade can drain a large backlog without discarding it.
+   Uploads can run longer than ten minutes while making progress; five minutes without progress stops an upload.
    Disk-full errors pause the desktop session; free space and select **Sync now** to resume.
    The desktop's `settings.json` and CLI settings accept `maximumTransfers`, `minimumFreeBytes` and
    `maximumSnapshotBytes`; restart the desktop after changing these global settings. `verifyUploads` is per connection.

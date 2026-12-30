@@ -84,6 +84,19 @@ public sealed class WebDavClient
         Account = account;
     }
 
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken,
+        HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        try { return await http.SendAsync(request, completion, timeout.Token); }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new HttpRequestException($"WebDAV {request.Method} timed out waiting for a response.",
+                error, HttpStatusCode.RequestTimeout);
+        }
+    }
+
     public async Task<RemoteListing> ListAsync(Regex excluded, CancellationToken cancellationToken,
         RemoteListing? previous = null, Func<string, bool>? include = null, IReadOnlyList<string>? probe = null)
     {
@@ -173,7 +186,7 @@ public sealed class WebDavClient
                     <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>
                     <d:getcontentlength/><d:getlastmodified/><d:supported-report-set/></d:prop></d:propfind>
                     """, Encoding.UTF8, "application/xml");
-                using var response = await http.SendAsync(request, cancellationToken);
+                using var response = await SendAsync(request, cancellationToken);
                 if (report && response.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
                 {
                     report = false;
@@ -314,7 +327,7 @@ public sealed class WebDavClient
             new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString))));
         if (etag is not null && !etag.StartsWith("W/", StringComparison.Ordinal))
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        using var response = await SendAsync(request, cancellationToken, HttpCompletionOption.ResponseHeadersRead);
         if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentRange is not null)
             throw new HttpRequestException($"Expected a complete download for {path}, got HTTP {(int)response.StatusCode}.",
                 null, response.StatusCode);
@@ -340,11 +353,39 @@ public sealed class WebDavClient
             response.Headers.ETag?.ToString() ?? request.Headers.IfMatch.SingleOrDefault()?.ToString(), modified);
     }
 
+    public async Task<(string Hash, string? ETag, DateTimeOffset? Modified)> HashAsync(string path, string? etag,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString))));
+        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
+        if (etag is not null && !etag.StartsWith("W/", StringComparison.Ordinal))
+            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
+        using var response = await SendAsync(request, cancellationToken, HttpCompletionOption.ResponseHeadersRead);
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentRange is not null)
+            throw new HttpRequestException($"Verification read for {path} failed: HTTP {(int)response.StatusCode}.",
+                null, response.StatusCode);
+        var transfer = new FileTransfer("Verifying upload", path, response.Content.Headers.ContentLength);
+        transfers.TryAdd(transfer, 0);
+        try
+        {
+            // Hash the response as it arrives; verification does not need another full-size disk copy.
+            using var hash = SHA256.Create();
+            await using var sink = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await transfer.CopyAsync(source, sink, cancellationToken);
+            await sink.FlushFinalBlockAsync(cancellationToken);
+            return (Convert.ToHexString(hash.Hash!), response.Headers.ETag?.ToString() ??
+                request.Headers.IfMatch.SingleOrDefault()?.ToString(), response.Content.Headers.LastModified);
+        }
+        finally { transfers.TryRemove(transfer, out _); }
+    }
+
     public async Task CreateDirectoryAsync(string path, CancellationToken cancellationToken)
     {
         var folder = new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString)) + '/');
         using var request = new HttpRequestMessage(new HttpMethod("MKCOL"), folder);
-        using var response = await http.SendAsync(request, cancellationToken);
+        using var response = await SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
     }
 
@@ -359,7 +400,7 @@ public sealed class WebDavClient
             <d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope>
             <d:locktype><d:write/></d:locktype></d:lockinfo>
             """, Encoding.UTF8, "application/xml");
-        using var locked = await http.SendAsync(acquire, cancellationToken);
+        using var locked = await SendAsync(acquire, cancellationToken);
         if (locked.StatusCode != HttpStatusCode.OK || !locked.Headers.TryGetValues("Lock-Token", out var values) ||
             values.SingleOrDefault() is not { } token || !token.StartsWith('<') || !token.EndsWith('>'))
             throw new IOException($"Cannot safely delete {path}: exclusive WebDAV LOCK failed (HTTP {(int)locked.StatusCode}).");
@@ -371,14 +412,14 @@ public sealed class WebDavClient
             check.Content = new StringContent("""
                 <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>
                 """, Encoding.UTF8, "application/xml");
-            using var listing = await http.SendAsync(check, cancellationToken);
+            using var listing = await SendAsync(check, cancellationToken);
             listing.EnsureSuccessStatusCode();
             var document = XDocument.Parse(await listing.Content.ReadAsStringAsync(cancellationToken));
             if (ReadListing(document, folder, false, null).Children.Count != 0)
                 throw new IOException($"Remote directory is no longer empty: {path}");
             using var request = new HttpRequestMessage(HttpMethod.Delete, folder);
             request.Headers.Add("If", $"({token})");
-            using var response = await http.SendAsync(request, cancellationToken);
+            using var response = await SendAsync(request, cancellationToken);
             if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.NoContent))
                 throw new HttpRequestException($"WebDAV directory deletion failed: HTTP {(int)response.StatusCode}.",
                     null, response.StatusCode);
@@ -392,7 +433,7 @@ public sealed class WebDavClient
                 using var release = new HttpRequestMessage(new HttpMethod("UNLOCK"), folder);
                 release.Headers.Add("Lock-Token", token);
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                try { using var response = await http.SendAsync(release, timeout.Token); }
+                try { using var response = await SendAsync(release, timeout.Token); }
                 catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException) { }
             }
         }
@@ -408,19 +449,35 @@ public sealed class WebDavClient
             new Uri(Root, string.Join('/', segments.Select(Uri.EscapeDataString))));
         request.Headers.TryAddWithoutValidation("Want-Repr-Digest", "sha-256=10");
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
+        // Let servers reject oversized requests before the client starts writing a multi-gigabyte body.
+        request.Headers.ExpectContinue = source.Length >= (1L << 30);
         if (exists)
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag!));
         else
             request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
         var transfer = new FileTransfer("Uploading", path, source.Length);
-        request.Content = new UploadContent(source, transfer, count => Interlocked.Add(ref uploadedBytes, count));
+        using var stalled = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        stalled.CancelAfter(TimeSpan.FromMinutes(5));
+        request.Content = new UploadContent(source, transfer, count =>
+        {
+            Interlocked.Add(ref uploadedBytes, count);
+            stalled.CancelAfter(TimeSpan.FromMinutes(5));
+        });
         if (modified is not null)
             request.Content.Headers.LastModified = modified.Value;
         transfers.TryAdd(transfer, 0);
         try
         {
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stalled.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(stalled.Token));
+                var text = new char[1024];
+                var count = await reader.ReadAsync(text.AsMemory(), stalled.Token);
+                throw new HttpRequestException($"Upload rejected: HTTP {(int)response.StatusCode} " +
+                    $"({response.ReasonPhrase}). " +
+                    new string(text, 0, count).Trim(), null, response.StatusCode);
+            }
             string? checksum = null;
             // A receipt's digest is not the stored file's digest. Require an explicit matching Content-Location.
             if (response.Content.Headers.ContentLocation is { } location && new Uri(request.RequestUri!, location) == request.RequestUri &&
@@ -433,6 +490,12 @@ public sealed class WebDavClient
             }
             return new UploadedFile(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, checksum);
         }
+        catch (OperationCanceledException error) when (stalled.IsCancellationRequested &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            throw new HttpRequestException("Upload stopped after five minutes without progress.", error,
+                HttpStatusCode.RequestTimeout);
+        }
         finally { transfers.TryRemove(transfer, out _); }
     }
 
@@ -443,7 +506,7 @@ public sealed class WebDavClient
         using var request = new HttpRequestMessage(HttpMethod.Delete,
             new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString))));
         request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
-        using var response = await http.SendAsync(request, cancellationToken);
+        using var response = await SendAsync(request, cancellationToken);
         if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.NoContent or HttpStatusCode.NotFound))
             throw new HttpRequestException($"WebDAV deletion failed: HTTP {(int)response.StatusCode}.",
                 null, response.StatusCode);

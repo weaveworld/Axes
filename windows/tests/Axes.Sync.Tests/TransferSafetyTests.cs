@@ -5,6 +5,123 @@ namespace Axes.Sync.Tests;
 
 public sealed partial class SyncTests
 {
+    [Fact]
+    public async Task OversizedUploadsLockOriginalsAndVerifyWithoutTemporaryCopies()
+    {
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root),
+            transfers: new TransferPolicy(3, 0, 8));
+        for (var index = 0; index < 3; index++)
+            File.WriteAllText(Path.Combine(localFolder, $"large-{index}.txt"), new string('x', 32768));
+        server.BeforePut = path =>
+        {
+            Assert.Empty(Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers")));
+            Assert.Null(engine.State.ReadPending()[path].Payload);
+            Assert.Throws<IOException>(() =>
+            {
+                using var writer = File.Open(Path.Combine(localFolder, path), FileMode.Open,
+                    FileAccess.Write, FileShare.None);
+            });
+        };
+        server.DuringGet = _ => Assert.Empty(Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers")));
+        Assert.Equal(new SyncResult(3, 0, 0, 0, 0), await engine.SyncOnceAsync());
+        Assert.Empty(engine.State.ReadPending());
+        for (var index = 0; index < 3; index++)
+        {
+            using var writable = File.Open(Path.Combine(localFolder, $"large-{index}.txt"), FileMode.Open,
+                FileAccess.Write, FileShare.None);
+            Assert.Equal(32768, writable.Length);
+        }
+    }
+
+    [Fact]
+    public async Task StreamedUploadRetriesAfterRestartWithoutDiscardingTheOriginal()
+    {
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root),
+            transfers: new TransferPolicy(1, 0, 1));
+        var path = Path.Combine(localFolder, "large.txt");
+        File.WriteAllText(path, "original large content");
+        server.FailPut = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        var pending = engine.State.ReadPending()["large.txt"];
+        Assert.Null(pending.Payload);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))), pending.Hash);
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root),
+            transfers: new TransferPolicy(1, 0, 1));
+        server.FailPut = false;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Equal("original large content", server.Files["large.txt"].Content);
+        Assert.Empty(engine.State.ReadPending());
+    }
+
+    [Fact]
+    public async Task StreamedUploadWithLostResponseReconcilesBeforeSendingANewerRevision()
+    {
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root),
+            transfers: new TransferPolicy(1, 0, 1));
+        var path = Path.Combine(localFolder, "large.txt");
+        File.WriteAllText(path, "first revision");
+        server.DropPutResponse = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        var pending = engine.State.ReadPending()["large.txt"];
+        Assert.Equal("Uploading", pending.Kind);
+        Assert.Null(pending.Payload);
+        File.WriteAllText(path, "newer revision");
+        engine.Dispose();
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root),
+            transfers: new TransferPolicy(1, 0, 1));
+        server.DropPutResponse = false;
+        var result = await engine.SyncOnceAsync();
+        Assert.Equal(1, result.Uploaded);
+        Assert.Equal(0, result.Conflicts);
+        Assert.Equal("newer revision", server.Files["large.txt"].Content);
+        Assert.Equal("newer revision", File.ReadAllText(path));
+        Assert.Empty(engine.State.ReadPending());
+    }
+
+    [Fact]
+    public async Task FullSnapshotBudgetStreamsNewWorkAndKeepsUnrelatedQueuedBytes()
+    {
+        engine.Dispose();
+        var policy = new TransferPolicy(1, 0, 4);
+        engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root), ["Archive"], transfers: policy);
+        var held = Path.Combine(engine.StateDirectory, "transfers", Guid.NewGuid() + ".upload");
+        File.WriteAllText(held, "old!");
+        engine.State.Queue("Archive/retained.txt", "Upload",
+            Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(held))), held);
+        policy.RegisterSnapshots(Path.Combine(engine.StateDirectory, "transfers"));
+        File.WriteAllText(Path.Combine(localFolder, "new.txt"), "new!");
+        server.BeforePut = _ => Assert.Equal(held, Assert.Single(
+            Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers"))));
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Equal("old!", File.ReadAllText(held));
+        Assert.Equal("Archive/retained.txt", Assert.Single(engine.State.ReadPending()).Key);
+    }
+
+    private sealed class HeaderOnlyLargeFile : MemoryStream
+    {
+        public override long Length => 2L << 30;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("The rejected upload body must not be read.");
+    }
+
+    [Fact]
+    public async Task EarlyLargeUploadRejectionReportsStatusBeforeReadingTheBody()
+    {
+        server.FailPut = true;
+        var client = new WebDavClient(http, server.Root);
+        await using var source = new HeaderOnlyLargeFile();
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => client.UploadAsync("large.bin", source,
+            null, false, default));
+        Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, error.StatusCode);
+        Assert.Equal(0, client.UploadedBytes);
+        Assert.Null(client.CurrentTransfer);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

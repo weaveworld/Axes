@@ -29,7 +29,8 @@ public sealed class SyncEngine : IDisposable
     {
         var busy = error is IOException && (error.HResult & 0xFFFF) is 32 or 33 ||
             error is System.ComponentModel.Win32Exception { NativeErrorCode: 32 or 33 };
-        var message = busy ? "File in use." : error.Message;
+        var detail = error.GetBaseException().Message;
+        var message = busy ? "File in use." : detail == error.Message ? detail : $"{error.Message} {detail}";
         State.RecordFailure(path, message);
         log?.Invoke($"Deferred: {path}: {message}");
         if (busy || error is HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or
@@ -140,32 +141,55 @@ public sealed class SyncEngine : IDisposable
             Marshal.SizeOf<FileIdInfo>()) ? $"{info.Volume:X}:{info.Id:N}" : null;
     }
 
-    private async Task<(string Hash, string Payload)> StageUploadAsync(string path, CancellationToken cancellationToken)
+    private async Task<(string Hash, string? Payload, FileStream? Source)> StageUploadAsync(string path,
+        CancellationToken cancellationToken)
     {
         var payload = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".upload");
         var complete = false;
+        var snapshot = false;
+        var source = new FileStream(GetLocalPath(path), FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
-            await using (var source = new FileStream(GetLocalPath(path), FileMode.Open, FileAccess.Read, FileShare.Read))
+            IDisposable? disk = null;
+            snapshot = transfers.TryReserveSnapshot(payload, source.Length);
+            if (snapshot)
             {
-                using var disk = transfers.ReserveDisk(payload, checked(source.Length * (verifyUploads ? 2 : 1)));
-                transfers.ReserveSnapshot(payload, source.Length);
+                try { disk = transfers.ReserveDisk(payload, source.Length); }
+                catch (TransferSpaceException error) when (!error.Critical)
+                {
+                    transfers.DeleteSnapshot(payload);
+                    snapshot = false;
+                }
+            }
+            if (!snapshot)
+            {
+                // Deny writes/deletion while streaming; no second full-size local copy is required.
+                ProgressChanged?.Invoke($"Checking upload source: {path}");
+                var sourceHash = Convert.ToHexString(await SHA256.HashDataAsync(source, cancellationToken));
+                source.Position = 0;
+                State.Queue(path, "Upload", sourceHash);
+                return (sourceHash, null, source);
+            }
+            using (disk)
+            {
                 ProgressChanged?.Invoke($"Preparing upload: {path}");
                 await using var destination = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 await source.CopyToAsync(destination, cancellationToken);
                 destination.Flush(true);
                 File.SetLastWriteTimeUtc(destination.SafeFileHandle, File.GetLastWriteTimeUtc(source.SafeFileHandle));
             }
+            await source.DisposeAsync();
             await using var staged = File.OpenRead(payload);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(staged, cancellationToken));
             complete = true;
             State.Queue(path, "Upload", hash, payload);
-            return (hash, payload);
+            return (hash, payload, null);
         }
         catch
         {
             // Keep a complete payload if its database commit fails; startup archives unreferenced uploads.
-            if (!complete)
+            await source.DisposeAsync();
+            if (snapshot && !complete)
                 transfers.DeleteSnapshot(payload);
             throw;
         }
@@ -504,6 +528,7 @@ public sealed class SyncEngine : IDisposable
                 var remoteChanged = previous is null ? entry is not null : entry is null || entry.ETag != previous.ETag;
                 var temporary = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".download");
                 DownloadedFile? content = null;
+                FileStream? directSource = null;
                 try
                 {
                     if (localHash == UnhashedLocal)
@@ -544,6 +569,7 @@ public sealed class SyncEngine : IDisposable
                             if (change.Payload is not null)
                                 RetireSnapshot(path, change, content?.Hash ?? previous?.Hash);
                             var staged = await StageUploadAsync(path, transferToken);
+                            directSource = staged.Source;
                             change = change with { Hash = localHash = staged.Hash, Payload = staged.Payload };
                         }
                     }
@@ -668,21 +694,24 @@ public sealed class SyncEngine : IDisposable
                     }
                     else if (localHash is not null && localChanged)
                     {
-                        if (change?.Payload is null || change.Kind == "Reconcile" || change.Hash != localHash || !File.Exists(change.Payload))
+                        if (directSource is null && (change?.Payload is null || change.Kind == "Reconcile" ||
+                            change.Hash != localHash || !File.Exists(change.Payload)))
                         {
                             if (change is not null)
                                 RetireSnapshot(path, change, previous?.Hash);
                             var staged = await StageUploadAsync(path, transferToken);
+                            directSource = staged.Source;
                             change = new PendingChange(path, "Upload", localHash = staged.Hash, staged.Payload, 0, null);
                         }
-                        await using var source = File.OpenRead(change!.Payload!);
-                        if (Convert.ToHexString(await SHA256.HashDataAsync(source, transferToken)) != localHash)
+                        await using var source = directSource ?? File.OpenRead(change!.Payload!);
+                        if (directSource is null &&
+                            Convert.ToHexString(await SHA256.HashDataAsync(source, transferToken)) != localHash)
                         {
-                            State.Queue(path, "Reconcile", localHash, change.Payload);
+                            State.Queue(path, "Reconcile", localHash, change!.Payload);
                             throw new IOException("Upload snapshot damaged. Retrying from the local file.");
                         }
                         source.Position = 0;
-                        State.Queue(path, "Uploading", localHash, change.Payload);
+                        State.Queue(path, "Uploading", localHash, change!.Payload);
                         UploadedFile uploadedFile;
                         try
                         {
@@ -702,15 +731,22 @@ public sealed class SyncEngine : IDisposable
                             State.Queue(path, "VerificationFailed", localHash, change.Payload);
                             throw new IOException("Upload verification failed: server checksum differs. Pending bytes are retained; Sync now retries.");
                         }
-                        content = verifyUploads && uploadedFile.Checksum is null || uploadedFile.ETag is null ||
-                            uploadedFile.ETag.StartsWith("W/", StringComparison.Ordinal)
-                            ? await remote.DownloadAsync(remotePath, temporary, null, transferToken, "Verifying upload")
-                            : new DownloadedFile(temporary, localHash, uploadedFile.ETag, uploadedFile.Modified);
+                        if (verifyUploads && uploadedFile.Checksum is null || uploadedFile.ETag is null ||
+                            uploadedFile.ETag.StartsWith("W/", StringComparison.Ordinal))
+                        {
+                            var verified = await remote.HashAsync(remotePath, uploadedFile.ETag, transferToken);
+                            content = new DownloadedFile(temporary, verified.Hash, verified.ETag, verified.Modified);
+                        }
+                        else
+                            content = new DownloadedFile(temporary, localHash,
+                                uploadedFile.ETag, uploadedFile.Modified);
                         if (content.Hash != localHash)
                         {
                             State.Queue(path, "VerificationFailed", localHash, change.Payload);
                             throw new IOException("Upload verification failed: server bytes differ. Pending bytes are retained; Sync now retries.");
                         }
+                        await source.DisposeAsync();
+                        directSource = null;
                         // The confirmed remote version survives a deferred local metadata update.
                         State.Complete(path, localHash, content.ETag, LocalFileId(path));
                         await RepairModifiedAsync(path, localHash, content.Modified, transferToken);
@@ -783,6 +819,8 @@ public sealed class SyncEngine : IDisposable
                 }
                 finally
                 {
+                    if (directSource is not null)
+                        await directSource.DisposeAsync();
                     File.Delete(temporary);
                 }
             }

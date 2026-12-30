@@ -56,17 +56,19 @@ public sealed class TransferPolicy(int maximumTransfers = 3, long minimumFreeByt
                 ForgetSnapshot(filename);
     }
 
-    public void ReserveSnapshot(string filename, long bytes)
+    public bool TryReserveSnapshot(string filename, long bytes)
     {
         lock (gate)
         {
             var volume = Path.GetPathRoot(filename)!;
             var used = snapshotBytes.GetValueOrDefault(volume);
-            if (bytes > MaximumSnapshotBytes - used)
-                throw new TransferSpaceException($"Upload snapshots need {bytes / 1048576d:N0} MiB; " +
-                    $"the staging limit is {MaximumSnapshotBytes / 1048576d:N0} MiB. Existing uploads are retained.");
+            // Bound ordinary copies per worker. Larger files use a read lease on the original instead.
+            if (bytes > Math.Min(1L << 30, MaximumSnapshotBytes / MaximumTransfers) ||
+                bytes > MaximumSnapshotBytes - used)
+                return false;
             snapshots.Add(filename, bytes);
             snapshotBytes[volume] = used + bytes;
+            return true;
         }
     }
 

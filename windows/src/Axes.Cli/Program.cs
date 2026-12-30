@@ -58,7 +58,7 @@ try
         }
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            Timeout = TimeSpan.FromMinutes(10)
+            Timeout = Timeout.InfiniteTimeSpan
         };
         clients.Add(http);
         if (connection.Username is not null)
