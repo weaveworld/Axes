@@ -12,13 +12,16 @@ class TransferSpaceException(message: String, val critical: Boolean = false) : I
 
 class TransferPolicy(val maximumTransfers: Int = 3, val minimumFreeBytes: Long = 1L shl 30,
     val maximumSnapshotBytes: Long = 16L shl 30) {
+    // Acquire the transfer permit before the repository mutex; the reverse order can block transfer completion.
     val slots = Semaphore(maximumTransfers)
+    // A single reservation total conservatively covers writes to both private and shared storage.
     private var reserved = 0L
     private val snapshots = mutableMapOf<File, Long>()
     private var snapshotBytes = 0L
 
     @Synchronized fun registerSnapshots(directory: File) {
         snapshots.keys.filter { it.parentFile == directory }.toList().forEach(::forgetSnapshot)
+        // Existing payloads can exceed the new limit; only new snapshots are checked against the limit.
         directory.listFiles().orEmpty().filter { it.isFile && it.extension.isEmpty() }.forEach {
             snapshots[it] = it.length(); snapshotBytes += it.length()
         }

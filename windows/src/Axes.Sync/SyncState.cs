@@ -10,6 +10,7 @@ public sealed record SyncResult(int Uploaded, int Downloaded, int Deleted, int C
 
 public sealed class SyncState : IDisposable
 {
+    // Serialize commands on this connection while independent HTTP transfers run outside these locks.
     private readonly SqliteConnection connection;
 
     public static void CheckStorage(string directory)

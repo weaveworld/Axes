@@ -66,6 +66,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     }
 
     private fun retireOperation(operation: Operation, document: Document, confirmedHash: String?) {
+        // Retire only owned private copies; keep shared sources in place and archive unconfirmed revisions.
         val source = operation.source?.let(Uri::parse)?.takeIf { it.scheme == "file" }?.path?.let(::File)
             ?.takeIf { it.parentFile == content && it.extension == "pending" }
         for (file in listOfNotNull(operation.payload?.let { File(payloads, it) }, source).distinct()) {
@@ -79,6 +80,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     }
 
     private fun queueShared(document: Document, uri: Uri, etag: String?, baseHash: String?) {
+        // Queue the existing URI without copying the backlog; freeze its bytes when the transfer starts.
         val file = CachedContent(context, uri)
         val hash = sha256(file)
         val replaced = dao.documentOperations(document.id).filter { it.kind.startsWith("UPLOAD") }
@@ -617,6 +619,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                 batch.map { candidate -> async(Dispatchers.IO) {
                                     transfers.slots.withPermit {
                                         currentCoroutineContext().ensureActive()
+                                        // Automatic passes retain verification failures until an explicit retry.
                                         if (candidate.kind == "UPLOAD_VERIFY" && !retryPending) {
                                             successful = false
                                             return@withPermit
@@ -754,6 +757,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         when (operation.kind) {
             "UPLOAD", "UPLOAD_VERIFY" -> {
                 val hash = requireNotNull(document.contentHash) { "Missing upload checksum" }
+                // Stage under the state mutex, release it for HTTP, then commit the confirmed revision under the mutex.
                 val payload = gate.withLock {
                     val file = File(payloads, operation.payload ?: UUID.randomUUID().toString())
                     if (!file.exists() || sha256(file) != hash) {

@@ -161,6 +161,7 @@ public sealed class SyncEngine : IDisposable
         }
         catch
         {
+            // Keep a complete payload if its database commit fails; startup archives unreferenced uploads.
             if (!complete)
                 transfers.DeleteSnapshot(payload);
             throw;
@@ -480,6 +481,7 @@ public sealed class SyncEngine : IDisposable
                     throw new IOException($"A tracked remote file became a directory: {path}");
                 var change = pending.GetValueOrDefault(path);
                 var verifyDeletion = localHash is null && change is { Kind: "DeleteRemote", Hash: not null };
+                // Hold a failed content check until explicit retry or a local edit, avoiding repeated conflict copies.
                 if (change is { Kind: "VerificationFailed" } && localHash == change.Hash && !retryVerification)
                 {
                     blocked.TryAdd(path, 0);
@@ -766,6 +768,7 @@ public sealed class SyncEngine : IDisposable
                 CancellationToken = cancellationToken
             }, async (path, token) =>
             {
+                // Shared slots keep other connections and Explorer downloads within the same transfer limit.
                 using var slot = await transfers.EnterAsync(token);
                 await ProcessFileAsync(path, token);
             });

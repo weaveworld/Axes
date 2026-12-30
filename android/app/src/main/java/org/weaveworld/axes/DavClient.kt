@@ -150,6 +150,7 @@ class DavClient(url: String, private val username: String, private val password:
             .header("Last-Modified", HTTP_DATE.format(Instant.ofEpochMilli(source.lastModified())))
             .put(source.asRequestBody()).build()).execute().use {
             if (it.code !in listOf(200, 201, 204)) throw DavException(it.code, "Upload not confirmed")
+            // Require matching Content-Location and identity encoding; a receipt's digest cannot verify stored bytes.
             val checksum = if (it.header("Content-Location")?.let(url(path)::resolve) == url(path) &&
                 (it.header("Content-Encoding") == null || it.header("Content-Encoding").equals("identity", true)))
                 Regex("^sha-256=:([A-Za-z0-9+/]{43}=):$").matchEntire(it.header("Repr-Digest").orEmpty().trim())

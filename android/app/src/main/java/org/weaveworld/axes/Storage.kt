@@ -104,6 +104,7 @@ interface AxesDao {
 abstract class AxesDatabase : RoomDatabase() {
     abstract fun dao(): AxesDao
     companion object {
+        // A nullable source keeps existing payload-only queue rows valid throughout the upgrade.
         val migration1To2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE operations ADD COLUMN source TEXT") }
         }

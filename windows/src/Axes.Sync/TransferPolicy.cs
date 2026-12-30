@@ -38,6 +38,7 @@ public sealed class TransferPolicy(int maximumTransfers = 3, long minimumFreeByt
         lock (gate)
         {
             UnregisterSnapshots(directory);
+            // Count old payloads even above the limit; only new snapshots are refused, so the backlog can drain.
             foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.upload"))
             {
                 snapshots[file.FullName] = file.Length;
@@ -100,6 +101,7 @@ public sealed class TransferPolicy(int maximumTransfers = 3, long minimumFreeByt
         var volume = Path.GetPathRoot(Path.GetFullPath(filename))!;
         lock (gate)
         {
+            // Reserve against bytes promised to other workers before any of them starts writing.
             var held = reserved.GetValueOrDefault(volume);
             CheckFreeSpace(filename, checked(bytes + held));
             reserved[volume] = checked(held + bytes);
