@@ -126,6 +126,7 @@ public sealed class SyncSession : IAsyncDisposable
                     while (messages.Count > 200)
                         messages.TryDequeue(out _);
                 }, Cloud, transfers, profile.VerifyUploads);
+                engine.ProgressChanged += phase => status = status with { Phase = phase };
                 lock (wake)
                     queued.UnionWith(engine.State.ReadPending().Keys);
                 engine.State.PendingChanged += (path, pending) =>

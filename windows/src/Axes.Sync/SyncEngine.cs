@@ -9,6 +9,7 @@ namespace Axes.Sync;
 
 public sealed class SyncEngine : IDisposable
 {
+    private const string UnhashedLocal = "local:unhashed";
     private readonly WebDavClient remote;
     private readonly Regex excluded;
     private readonly Action<string>? log;
@@ -21,6 +22,7 @@ public sealed class SyncEngine : IDisposable
     public string LocalFolder { get; }
     public string StateDirectory { get; }
     public SyncState State { get; }
+    public event Action<string>? ProgressChanged;
     public event Action<string>? RetryRequested;
 
     private void DeferFile(string path, Exception error)
@@ -148,6 +150,7 @@ public sealed class SyncEngine : IDisposable
             {
                 using var disk = transfers.ReserveDisk(payload, checked(source.Length * (verifyUploads ? 2 : 1)));
                 transfers.ReserveSnapshot(payload, source.Length);
+                ProgressChanged?.Invoke($"Preparing upload: {path}");
                 await using var destination = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 await source.CopyToAsync(destination, cancellationToken);
                 destination.Flush(true);
@@ -267,6 +270,7 @@ public sealed class SyncEngine : IDisposable
                         folders.Push(filename);
                         continue;
                     }
+                    ProgressChanged?.Invoke($"Checking local files ({local.Count + blocked.Count + 1:N0}): {path}");
                     try
                     {
                         if (cloudInfo.IsPinned && cloudInfo.IsPartial)
@@ -278,6 +282,12 @@ public sealed class SyncEngine : IDisposable
                         }
                         await using var stream = new FileStream(filename, FileMode.Open,
                             FileAccess.Read, FileShare.Read);
+                        if (!files.ContainsKey(path))
+                        {
+                            // Discover new paths without reading the whole backlog before the first transfer.
+                            local.Add(path, UnhashedLocal);
+                            continue;
+                        }
                         local.Add(path, Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)));
                     }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or
@@ -309,8 +319,16 @@ public sealed class SyncEngine : IDisposable
             {
                 if (excluded.IsMatch(path) || !Included(path) || blocked.ContainsKey(path))
                     continue;
+                ProgressChanged?.Invoke($"Checking local changes: {path}");
                 var previous = files.GetValueOrDefault(path);
                 var change = pending.GetValueOrDefault(path);
+                if (local.GetValueOrDefault(path) == UnhashedLocal)
+                {
+                    // Preserve existing retry hashes and payloads until this file's worker reads its current bytes.
+                    if (change is null or { Kind: "ReadLocal", Payload: null })
+                        State.Queue(path, "Upload");
+                    continue;
+                }
                 if (!local.TryGetValue(path, out var hash))
                 {
                     // A lost PUT response can leave the staged version on the server without a baseline.
@@ -339,6 +357,7 @@ public sealed class SyncEngine : IDisposable
             Dictionary<string, RemoteEntry> remoteEntries;
             try
             {
+                ProgressChanged?.Invoke("Checking server folders");
                 var previousListing = State.ReadRemoteListing(excluded.ToString());
                 using var discovery = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, interruptListing);
                 List<string>? probe = null;
@@ -481,20 +500,27 @@ public sealed class SyncEngine : IDisposable
                     throw new IOException($"A tracked remote file became a directory: {path}");
                 var change = pending.GetValueOrDefault(path);
                 var verifyDeletion = localHash is null && change is { Kind: "DeleteRemote", Hash: not null };
-                // Hold a failed content check until explicit retry or a local edit, avoiding repeated conflict copies.
-                if (change is { Kind: "VerificationFailed" } && localHash == change.Hash && !retryVerification)
-                {
-                    blocked.TryAdd(path, 0);
-                    Interlocked.Increment(ref failed);
-                    deferDeletes = true;
-                    return;
-                }
                 var localChanged = localHash != previous?.Hash || verifyDeletion;
                 var remoteChanged = previous is null ? entry is not null : entry is null || entry.ETag != previous.ETag;
                 var temporary = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".download");
                 DownloadedFile? content = null;
                 try
                 {
+                    if (localHash == UnhashedLocal)
+                    {
+                        ProgressChanged?.Invoke($"Checking file contents: {path}");
+                        await using var current = new FileStream(GetLocalPath(path), FileMode.Open,
+                            FileAccess.Read, FileShare.Read);
+                        localHash = Convert.ToHexString(await SHA256.HashDataAsync(current, transferToken));
+                    }
+                    // Hold a failed content check until explicit retry or a local edit, avoiding repeated conflict copies.
+                    if (change is { Kind: "VerificationFailed" } && localHash == change.Hash && !retryVerification)
+                    {
+                        blocked.TryAdd(path, 0);
+                        Interlocked.Increment(ref failed);
+                        deferDeletes = true;
+                        return;
+                    }
                     var cloudInfo = cloud?.Inspect(GetLocalPath(path)) ?? default;
                     if (localHash is not null && change is { Kind: "Uploading" or "DeleteRemote", Hash: not null } &&
                         localHash != change.Hash)
@@ -762,6 +788,7 @@ public sealed class SyncEngine : IDisposable
             }
             var deletions = paths.Where(p => files.ContainsKey(p) &&
                 (!local.ContainsKey(p) || !remoteEntries.ContainsKey(p))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            ProgressChanged?.Invoke("Synchronizing files");
             await Parallel.ForEachAsync(paths.Where(p => !deletions.Contains(p)), new ParallelOptions
             {
                 MaxDegreeOfParallelism = transfers.MaximumTransfers,

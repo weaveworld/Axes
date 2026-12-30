@@ -5,6 +5,35 @@ namespace Axes.Sync.Tests;
 
 public sealed partial class SyncTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewFileContentsAreReadAfterServerDiscovery(bool matchingRemote)
+    {
+        var path = Path.Combine(localFolder, "new.txt");
+        File.WriteAllText(path, "local bytes");
+        if (matchingRemote)
+            server.Files["new.txt"] = new ServerFile("local bytes");
+        var progress = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        engine.ProgressChanged += progress.Enqueue;
+        server.BeforeListing = _ =>
+        {
+            // Metadata discovery must not have hashed or copied the new local content.
+            var pending = engine.State.ReadPending()["new.txt"];
+            Assert.Null(pending.Hash);
+            Assert.Null(pending.Payload);
+            return Task.CompletedTask;
+        };
+        var result = await engine.SyncOnceAsync();
+        Assert.Equal(0, result.Failed);
+        Assert.Equal(matchingRemote ? 0 : 1, result.Uploaded);
+        Assert.Equal("local bytes", server.Files["new.txt"].Content);
+        Assert.Empty(engine.State.ReadPending());
+        Assert.Contains(progress, p => p.StartsWith("Checking local files (1):"));
+        Assert.Contains("Checking server folders", progress);
+        Assert.Contains("Checking file contents: new.txt", progress);
+    }
+
     [Fact]
     public async Task LargeQueueOnlySnapshotsTheThreeActiveUploads()
     {

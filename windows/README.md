@@ -62,6 +62,8 @@ dotnet run --project src/Axes.Desktop -c Release
    returned by the server, or downloads the uploaded bytes to compare them. It is enabled for new and existing connections.
    Disabling it avoids this extra download when the server returns a strong ETag; conditional writes remain enabled.
    A failed content check retains the pending bytes and waits for **Sync now** before another attempt.
+   During discovery, the status shows the local file count/path and the server-check phase. New files are queued
+   without hashing the entire backlog first; their contents are read when a transfer worker reaches them.
 5. Settings live in `%LOCALAPPDATA%\Axes\settings.json`. Passwords live in Windows Credential Manager under
    `Axes/<credential-id>`; JSON stores only the reference. An empty password field keeps the saved password
    only for the same scheme, host, port and username.

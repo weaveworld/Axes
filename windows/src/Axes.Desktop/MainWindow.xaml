@@ -45,7 +45,8 @@
             <DockPanel>
               <TextBlock x:Name="TransferSize" DockPanel.Dock="Right" FontWeight="SemiBold"
                          VerticalAlignment="Center" Foreground="#165C8B"/>
-              <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"/>
+              <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             </DockPanel>
             <TextBlock x:Name="TransferPath" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"
                        Visibility="Collapsed" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
