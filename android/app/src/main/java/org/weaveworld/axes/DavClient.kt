@@ -21,10 +21,12 @@ import java.util.concurrent.TimeUnit
 data class DavEntry(val path: String, val directory: Boolean, val etag: String?, val size: Long, val modified: Long)
 data class DavListing(val entries: List<DavEntry>, val deleted: Set<String>, val token: String?, val full: Boolean)
 data class DavDownload(val etag: String?, val modified: Long)
+data class DavUpload(val etag: String?, val modified: Long = 0, val checksum: String? = null)
 class DavException(val status: Int, message: String) : IOException("HTTP $status: $message")
 
 /** A connection is confined to its configured DAV root; credentials never follow redirects. */
-class DavClient(url: String, private val username: String, private val password: String) {
+class DavClient(url: String, private val username: String, private val password: String,
+    private val transfers: TransferPolicy = TransferPolicy()) {
     val root: HttpUrl = url.toHttpUrl().let { parsed ->
         require(parsed.query == null && parsed.fragment == null) { "Use a folder URL without a query or fragment" }
         require(parsed.username.isEmpty() && parsed.password.isEmpty()) { "Enter credentials separately" }
@@ -114,7 +116,23 @@ class DavClient(url: String, private val username: String, private val password:
         http.newCall(download.get().build()).execute().use {
             if (it.code != 200 || it.header("Content-Range") != null) throw DavException(it.code, "Download failed")
             val tag = it.header("ETag")
-            val bytes = it.body!!.byteStream().use { input -> target.outputStream().use(input::copyTo) }
+            val bytes = transfers.reserveDisk(target, it.body!!.contentLength().takeIf { n -> n >= 0 } ?: size.coerceAtLeast(0)).use { _ ->
+                it.body!!.byteStream().use { input -> target.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    var nextCheck = 0L
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (total >= nextCheck) {
+                            transfers.checkSpace(target.parentFile!!.usableSpace, count.toLong())
+                            nextCheck = total + (16L shl 20)
+                        }
+                        output.write(buffer, 0, count); total += count
+                    }
+                    total
+                } }
+            }
             if (size >= 0 && (tag == null || tag == etag) && bytes != size)
                 throw IOException("Download length differs from the DAV listing for $path")
             val modified = it.header("Last-Modified")?.let { date -> runCatching {
@@ -125,13 +143,22 @@ class DavClient(url: String, private val username: String, private val password:
         }
     }
 
-    fun upload(path: String, source: File, etag: String?): String? {
+    fun upload(path: String, source: File, etag: String?): DavUpload {
         require(etag == null || (!etag.startsWith("W/") && etag.startsWith('"'))) { "Server must supply a strong ETag to replace a file" }
         http.newCall(request(path).header(if (etag == null) "If-None-Match" else "If-Match", etag ?: "*")
+            .header("Want-Repr-Digest", "sha-256=10").header("Accept-Encoding", "identity")
             .header("Last-Modified", HTTP_DATE.format(Instant.ofEpochMilli(source.lastModified())))
             .put(source.asRequestBody()).build()).execute().use {
             if (it.code !in listOf(200, 201, 204)) throw DavException(it.code, "Upload not confirmed")
-            return it.header("ETag")
+            val checksum = if (it.header("Content-Location")?.let(url(path)::resolve) == url(path) &&
+                (it.header("Content-Encoding") == null || it.header("Content-Encoding").equals("identity", true)))
+                Regex("^sha-256=:([A-Za-z0-9+/]{43}=):$").matchEntire(it.header("Repr-Digest").orEmpty().trim())
+                    ?.groupValues?.get(1)?.let { digest -> java.util.Base64.getDecoder().decode(digest)
+                        .joinToString("") { byte -> "%02x".format(byte) } } else null
+            val modified = it.header("Last-Modified")?.let { date -> runCatching {
+                ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+            }.getOrNull() } ?: 0
+            return DavUpload(it.header("ETag"), modified, checksum)
         }
     }
 

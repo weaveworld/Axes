@@ -8,6 +8,7 @@ import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -118,9 +119,65 @@ class OfflineChangesTest {
 
     private fun create(parent: Uri, name: String, text: String? = null): Uri {
         val uri = DocumentsContract.createDocument(context.contentResolver, parent,
-            if (text == null) DocumentsContract.Document.MIME_TYPE_DIR else "text/plain", name)!!
+            if (text == null) DocumentsContract.Document.MIME_TYPE_DIR else
+                if (name.endsWith(".ffs_db")) "application/octet-stream" else "text/plain", name)!!
         if (text != null) context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
         return uri
+    }
+
+    @Test fun sharedImportsOnlyDuplicateFilesWithinTheSnapshotBudget() = runBlocking(Dispatchers.IO) {
+        val defaults = repository.transfers
+        try {
+            repository.configureTransfers(3, defaults.minimumFreeBytes, 3 * 32768)
+            repeat(20) { create(folder, "batch-$it.txt", "x".repeat(32768)) }
+            create(folder, "sync.ffs_db", "ignore control file")
+            val temporary = create(folder, "RecycleBin~1.ffs_tmp")
+            create(temporary, "ignore.txt", "ignore temporary tree")
+            rejectWrites = true
+            assertFalse(repository.sync(connectionId))
+            val operations = database.dao().operations(connectionId)
+            assertEquals(20, operations.size)
+            assertTrue(operations.all { it.source?.startsWith("content:") == true })
+            assertEquals(3, operations.count { it.payload != null })
+            assertTrue(File(context.filesDir, "content").listFiles()!!.isEmpty())
+            assertEquals(3 * 32768L, File(context.filesDir, "pending").listFiles()!!.sumOf(File::length))
+            operations.forEach { assertEquals(32768, repository.cachedFile(it.documentId).length()) }
+            repository = Repository(context, database, CredentialVault(context))
+            rejectWrites = false
+            repeat(20) { if (database.dao().operations(connectionId).isNotEmpty()) repository.sync() }
+            assertTrue(database.dao().operations(connectionId).isEmpty())
+            assertEquals(20, files.size)
+            assertFalse(files.containsKey("sync.ffs_db"))
+        } finally { repository.configureTransfers(defaults.maximumTransfers, defaults.minimumFreeBytes, defaults.maximumSnapshotBytes) }
+    }
+
+    @Test fun anotherSharedEditDuringUploadIsKeptAndQueuedForTheNextVersion() = runBlocking(Dispatchers.IO) {
+        val uri = create(folder, "changing.txt", "first bytes")
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT") {
+                    started.countDown(); check(release.await(15, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync(connectionId) }
+        try {
+            assertTrue(started.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write("new local bytes".toByteArray()) }
+        } finally { release.countDown() }
+        assertTrue(withTimeout(20_000) { syncing.await() })
+        val document = database.dao().documentAt(connectionId, "changing.txt")!!
+        assertTrue(document.dirty)
+        assertEquals("new local bytes", repository.cachedFile(document.id).readText())
+        assertEquals("first bytes", files["changing.txt"]!!.first)
+        assertTrue(repository.sync())
+        assertEquals("new local bytes", files["changing.txt"]!!.first)
+        assertEquals(uri, repository.offline.sharedUri(document.id))
+        assertTrue(database.dao().operations(connectionId).isEmpty())
     }
 
     @Test fun sharedFileDatesAreRepairedOnlyForMatchingContents() = runBlocking(Dispatchers.IO) {

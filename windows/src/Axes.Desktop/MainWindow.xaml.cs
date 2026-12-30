@@ -15,6 +15,7 @@ public partial class MainWindow : Window
 {
     private readonly string filename;
     private DesktopSettings settings;
+    private readonly TransferPolicy transfers;
     private readonly Dictionary<Guid, SyncSession> sessions = [];
     private readonly Forms.NotifyIcon tray;
     private readonly Dictionary<string, Drawing.Icon> icons = [];
@@ -33,6 +34,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         this.filename = filename;
         settings = DesktopSettings.Load(filename);
+        transfers = new TransferPolicy(settings.MaximumTransfers, settings.MinimumFreeBytes, settings.MaximumSnapshotBytes);
         using var iconStream = System.Windows.Application.GetResourceStream(
             new Uri("pack://application:,,,/Assets/axes-tray.ico")).Stream;
         var size = Forms.SystemInformation.SmallIconSize;
@@ -111,7 +113,7 @@ public partial class MainWindow : Window
         shutdownWait = ThreadPool.RegisterWaitForSingleObject(shutdownSignal,
             (_, _) => Dispatcher.InvokeAsync(ExitAsync), null, Timeout.Infinite, executeOnlyOnce: true);
         foreach (var profile in settings.Connections.Where(p => p.Enabled))
-            sessions.Add(profile.Id, new SyncSession(profile, settings.PollIntervalSeconds));
+            sessions.Add(profile.Id, new SyncSession(profile, settings.PollIntervalSeconds, transfers));
         Servers.ItemsSource = settings.Connections;
         if (settings.Connections.Count > 0)
             Servers.SelectedIndex = 0;
@@ -130,6 +132,7 @@ public partial class MainWindow : Window
         LocalFolder.Text = "";
         Exclusions.Text = "";
         ConnectionEnabled.IsChecked = true;
+        VerifyUploads.IsChecked = true;
         formError = null;
         SettingsScroll.ScrollToTop();
         RefreshStatus();
@@ -148,6 +151,7 @@ public partial class MainWindow : Window
         Exclusions.Text = string.Join(Environment.NewLine, profile.ExcludedPaths);
         formError = null;
         ConnectionEnabled.IsChecked = profile.Enabled;
+        VerifyUploads.IsChecked = profile.VerifyUploads;
         SettingsScroll.ScrollToTop();
         RefreshStatus();
     }
@@ -197,6 +201,7 @@ public partial class MainWindow : Window
                 CredentialId = username.Length == 0 ? null : selected.CredentialId,
                 UseCloudFiles = true,
                 Enabled = ConnectionEnabled.IsChecked == true,
+                VerifyUploads = VerifyUploads.IsChecked == true,
                 ExcludedPaths = Exclusions.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries |
                     StringSplitOptions.TrimEntries)
             };
@@ -227,7 +232,7 @@ public partial class MainWindow : Window
                 await previous.DisposeAsync();
             settings = candidate;
             if (updated.Enabled)
-                sessions.Add(updated.Id, new SyncSession(updated, settings.PollIntervalSeconds));
+                sessions.Add(updated.Id, new SyncSession(updated, settings.PollIntervalSeconds, transfers));
             Servers.ItemsSource = null;
             Servers.ItemsSource = settings.Connections;
             Servers.SelectedItem = updated;

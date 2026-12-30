@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 
 namespace Axes.Sync.Tests;
 
-public sealed class SyncTests : IAsyncLifetime
+public sealed partial class SyncTests : IAsyncLifetime
 {
     private readonly string sandbox = Path.Combine(Path.GetTempPath(), "Axes.Tests", Guid.NewGuid().ToString());
     private readonly WebDavServer server = new();
@@ -319,9 +319,9 @@ public sealed class SyncTests : IAsyncLifetime
         File.WriteAllText(file, "original");
         await engine.SyncOnceAsync();
         File.WriteAllText(file, "latest");
-        server.FailListing = true;
-        await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
-        server.FailListing = false;
+        server.FailPut = true;
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+        server.FailPut = false;
         File.WriteAllText(engine.State.ReadPending()["note"].Payload!, "damaged");
         Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
         Assert.Equal("original", server.Files["note"].Content);
@@ -874,7 +874,9 @@ public sealed class SyncTests : IAsyncLifetime
         var change = Assert.Single(engine.State.ReadPending()).Value;
         Assert.Equal("Upload", change.Kind);
         Assert.Equal(1, change.Attempts);
-        Assert.Equal("survives restart", File.ReadAllText(change.Payload!));
+        Assert.Null(change.Payload);
+        Assert.Equal("survives restart", File.ReadAllText(Path.Combine(localFolder, "offline.txt")));
+        Assert.Empty(Directory.GetFiles(Path.Combine(engine.StateDirectory, "transfers")));
 
         engine.Dispose();
         engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
@@ -972,9 +974,9 @@ public sealed class SyncTests : IAsyncLifetime
             if (queued)
             {
                 File.WriteAllText(Path.Combine(folder, "tracked.txt"), "pending edit");
-                server.FailListing = true;
-                await Assert.ThrowsAsync<HttpRequestException>(() => engine.SyncOnceAsync());
-                server.FailListing = false;
+                server.FailPut = true;
+                Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
+                server.FailPut = false;
             }
             Directory.Delete(folder, true);
         }

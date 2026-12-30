@@ -16,7 +16,8 @@ import java.util.concurrent.TimeUnit
 
 class AxesApplication : Application() {
     val repository by lazy {
-        Repository(this, Room.databaseBuilder(this, AxesDatabase::class.java, "axes.db").build(), CredentialVault(this))
+        Repository(this, Room.databaseBuilder(this, AxesDatabase::class.java, "axes.db")
+            .addMigrations(AxesDatabase.migration1To2).build(), CredentialVault(this))
     }
     override fun onCreate() {
         super.onCreate()

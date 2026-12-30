@@ -13,6 +13,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -39,7 +41,8 @@ data class CollectionState(val connectionId: String, val path: String, val token
 @Entity(tableName = "operations")
 data class Operation(@PrimaryKey val id: String, val documentId: String, val connectionId: String,
     val kind: String, val path: String, val payload: String? = null, val baseEtag: String? = null,
-    val baseHash: String? = null, val destination: String? = null, val error: String? = null, val created: Long = System.currentTimeMillis())
+    val baseHash: String? = null, val destination: String? = null, val error: String? = null,
+    val created: Long = System.currentTimeMillis(), val source: String? = null)
 
 @Entity(tableName = "events")
 data class Event(@PrimaryKey(autoGenerate = true) val id: Long = 0, val time: Long = System.currentTimeMillis(),
@@ -97,8 +100,15 @@ interface AxesDao {
     @Query("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 200)") fun trimEvents()
 }
 
-@Database(entities = [Connection::class, Document::class, CollectionState::class, Operation::class, Event::class], version = 1)
-abstract class AxesDatabase : RoomDatabase() { abstract fun dao(): AxesDao }
+@Database(entities = [Connection::class, Document::class, CollectionState::class, Operation::class, Event::class], version = 2)
+abstract class AxesDatabase : RoomDatabase() {
+    abstract fun dao(): AxesDao
+    companion object {
+        val migration1To2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE operations ADD COLUMN source TEXT") }
+        }
+    }
+}
 
 /** Only ciphertext lives in preferences. Android Keystore holds the non-exportable encryption key. */
 class CredentialVault(context: Context) {

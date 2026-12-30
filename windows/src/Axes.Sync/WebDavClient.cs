@@ -14,6 +14,7 @@ namespace Axes.Sync;
 public sealed record RemoteEntry(string Path, bool IsDirectory, string? ETag,
     long? Length = null, DateTimeOffset? Modified = null);
 public sealed record DownloadedFile(string Filename, string Hash, string? ETag, DateTimeOffset? Modified = null);
+public sealed record UploadedFile(string? ETag, DateTimeOffset? Modified, string? Checksum = null);
 public sealed record RemoteListing(Dictionary<string, RemoteEntry> Entries, Dictionary<string, string?> Tokens);
 
 public sealed class FileTransfer(string action, string path, long? total)
@@ -24,14 +25,21 @@ public sealed class FileTransfer(string action, string path, long? total)
     private long bytes;
     public long Bytes => Interlocked.Read(ref bytes);
 
-    internal async Task CopyAsync(Stream source, Stream destination, CancellationToken cancellationToken)
+    internal async Task CopyAsync(Stream source, Stream destination, CancellationToken cancellationToken,
+        TransferPolicy? policy = null)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(65536);
         try
         {
             int count;
+            long nextSpaceCheck = 0;
             while ((count = await source.ReadAsync(buffer, cancellationToken)) > 0)
             {
+                if (policy is not null && destination is FileStream file && Bytes >= nextSpaceCheck)
+                {
+                    policy.CheckFreeSpace(file.Name, count);
+                    nextSpaceCheck = Bytes + (16L << 20);
+                }
                 await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
                 Interlocked.Add(ref bytes, count);
             }
@@ -63,6 +71,7 @@ public sealed class WebDavClient
     }
     public Uri Root { get; }
     public string Account { get; }
+    public TransferPolicy Transfers { get; set; } = TransferPolicy.Shared;
 
     public WebDavClient(HttpClient http, Uri root, string account = "")
     {
@@ -306,12 +315,13 @@ public sealed class WebDavClient
             throw new HttpRequestException($"Expected a complete download for {path}, got HTTP {(int)response.StatusCode}.",
                 null, response.StatusCode);
         var transfer = new FileTransfer(action, path, response.Content.Headers.ContentLength);
+        using var disk = Transfers.ReserveDisk(filename, response.Content.Headers.ContentLength ?? expectedLength ?? 0);
         transfers.TryAdd(transfer, 0);
         try
         {
             await using var destination = new FileStream(filename, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await transfer.CopyAsync(source, destination, cancellationToken);
+            await transfer.CopyAsync(source, destination, cancellationToken, Transfers);
             if (expectedLength is not null && destination.Length != expectedLength)
                 throw new IOException($"Download length differs from the DAV listing for {path}.");
             destination.Flush(true);
@@ -384,7 +394,7 @@ public sealed class WebDavClient
         }
     }
 
-    public async Task UploadAsync(string path, Stream source, string? etag, bool exists,
+    public async Task<UploadedFile> UploadAsync(string path, Stream source, string? etag, bool exists,
         CancellationToken cancellationToken, DateTimeOffset? modified = null)
     {
         if (exists && (etag is null || etag.StartsWith("W/", StringComparison.Ordinal)))
@@ -392,6 +402,8 @@ public sealed class WebDavClient
         var segments = path.Split('/');
         using var request = new HttpRequestMessage(HttpMethod.Put,
             new Uri(Root, string.Join('/', segments.Select(Uri.EscapeDataString))));
+        request.Headers.TryAddWithoutValidation("Want-Repr-Digest", "sha-256=10");
+        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
         if (exists)
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag!));
         else
@@ -403,8 +415,19 @@ public sealed class WebDavClient
         transfers.TryAdd(transfer, 0);
         try
         {
-            using var response = await http.SendAsync(request, cancellationToken);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             response.EnsureSuccessStatusCode();
+            string? checksum = null;
+            // A receipt's digest is not the stored file's digest. Require an explicit matching Content-Location.
+            if (response.Content.Headers.ContentLocation is { } location && new Uri(request.RequestUri!, location) == request.RequestUri &&
+                response.Content.Headers.ContentEncoding.All(e => e.Equals("identity", StringComparison.OrdinalIgnoreCase)) &&
+                response.Headers.TryGetValues("Repr-Digest", out var values))
+            {
+                var match = Regex.Match(string.Join(',', values).Trim(), @"^sha-256=:([A-Za-z0-9+/]{43}=):$");
+                if (match.Success)
+                    checksum = Convert.ToHexString(Convert.FromBase64String(match.Groups[1].Value));
+            }
+            return new UploadedFile(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, checksum);
         }
         finally { transfers.TryRemove(transfer, out _); }
     }

@@ -1,5 +1,8 @@
 {
   "pollIntervalSeconds": 30,
+  "maximumTransfers": 3,
+  "minimumFreeBytes": 1073741824,
+  "maximumSnapshotBytes": 17179869184,
   "connections": [
     {
       "name": "Work",
@@ -7,6 +10,7 @@
       "localFolder": "D:\\Sync\\Work",
       "username": "your-user",
       "passwordEnvironmentVariable": "AXES_DAV_WORK_PASSWORD",
+      "verifyUploads": true,
       "excludedPaths": ["Archive", "Temporary"]
     },
     {
@@ -15,6 +19,7 @@
       "localFolder": "D:\\Sync\\Home",
       "username": "your-user",
       "passwordEnvironmentVariable": "AXES_DAV_HOME_PASSWORD",
+      "verifyUploads": true,
       "excludedPaths": []
     }
   ]

@@ -83,7 +83,7 @@ public sealed class SyncSession : IAsyncDisposable
 
     public CloudFilesProvider? Cloud { get; private set; }
 
-    public SyncSession(ConnectionProfile profile, int pollIntervalSeconds)
+    public SyncSession(ConnectionProfile profile, int pollIntervalSeconds, TransferPolicy? transfers = null)
     {
         Profile = profile;
         worker = Task.Run(async () =>
@@ -125,7 +125,7 @@ public sealed class SyncSession : IAsyncDisposable
                     messages.Enqueue(DateTime.Now.ToString("HH:mm:ss ") + message);
                     while (messages.Count > 200)
                         messages.TryDequeue(out _);
-                }, Cloud);
+                }, Cloud, transfers, profile.VerifyUploads);
                 lock (wake)
                     queued.UnionWith(engine.State.ReadPending().Keys);
                 engine.State.PendingChanged += (path, pending) =>
@@ -164,14 +164,16 @@ public sealed class SyncSession : IAsyncDisposable
                 var interrupted = false;
                 var retryAt = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 var failures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                engine.RetryRequested += path => failures.Add(path);
+                engine.RetryRequested += path => { lock (failures) failures.Add(path); };
                 while (!cancellation.IsCancellationRequested)
                 {
                     HashSet<string>? paths = null;
                     Dictionary<string, string>? moves = null;
+                    bool retryVerification;
                     long delay;
                     lock (wake)
                     {
+                        retryVerification = manual;
                         var now = Environment.TickCount64;
                         var nextRetry = retryAt.Count == 0 ? long.MaxValue : retryAt.Values.Min();
                         var nextLocal = changed.Count == 0 ? nextRetry : Math.Min(readyAt, nextRetry);
@@ -228,7 +230,7 @@ public sealed class SyncSession : IAsyncDisposable
                         status = status with { Phase = "Checking for changes" };
                         failures.Clear();
                         var result = await engine.SyncOnceAsync(cancellation.Token, paths, polling?.Token ?? default,
-                            backgroundPoll: polling is not null, renames: moves);
+                            backgroundPoll: polling is not null, renames: moves, retryVerification: retryVerification);
                         var pending = engine.State.ReadPending();
                         lock (wake)
                         {
@@ -262,7 +264,9 @@ public sealed class SyncSession : IAsyncDisposable
                     }
                     catch (Exception error) when (!cancellation.IsCancellationRequested)
                     {
-                        status = new SessionStatus("Connection error", status.LastSync,
+                        if (TransferPolicy.IsDiskFull(error))
+                            Paused = true;
+                        status = new SessionStatus(Paused ? "Paused: insufficient disk space" : "Connection error", status.LastSync,
                             status.Result, Error: error.Message);
                         messages.Enqueue(DateTime.Now.ToString("HH:mm:ss ") + error.Message);
                         while (messages.Count > 200)

@@ -144,12 +144,17 @@ and safe repair of an identical cached copy. Keep credentials out of build outpu
    Edits to tracked shared files queue conditional uploads before remote synchronization; remote updates overwrite
    the same shared document so saved VLC paths remain stable. New files are imported only by **Sync offline changes**
    within the selected connection's folder; ordinary background synchronization does not import untracked additions.
-   Importing adopts the existing shared file and stores an immutable upload snapshot before transferring it.
+   Importing adopts the existing shared file without duplicating the whole backlog. An immutable upload snapshot
+   is created only when that file's transfer starts.
    Removing a shared file manually does not delete it on DAV; a pinned file downloads again on synchronization.
    Eviction removes bytes and cache flags only. Remote deletion is an
    explicit queued operation, never an inference from a missing cache file. Remote deletion releases unused
    names. If a deleted file reappears, its retained local bytes remain accessible under a separate name.
-3. `files/pending` holds immutable upload payloads. `files/edits` holds editor working copies and their
+3. `files/pending` holds active and previously queued immutable upload payloads. New private imports and editor
+   saves retain their durable source in `files/content/*.pending` until confirmed; the queue records its URI.
+   Shared edits reference their existing shared file. Upgrades migrate the database without removing old pending
+   payloads, accounts or cached files. Superseded unique revisions are kept in `files/recovery`.
+   `files/edits` holds editor working copies and their
    captured base versions. After restart, only a journal marked complete by a successful close can resume an upload.
    Interrupted edits and failed closes leave the original intact. Nonempty partial writes appear as separate
    local recovery copies. A successful close can intentionally save an empty file. Damaged journals are isolated
@@ -167,6 +172,16 @@ and safe repair of an identical cached copy. Keep credentials out of build outpu
 5. Local metadata and credentials belong to this Android installation. Shared files remain after uninstall, but their
    tracking metadata does not. Export private retained files before clearing application data or uninstalling Axes.
    Removing a connection removes its tracked cached/offline files, never server files or unknown shared files.
+6. **Transfer settings** controls the shared transfer limit (three by default), free-space reserve (1 GiB) and
+   temporary upload-copy limit (16 GiB). Existing payloads can upload even when they exceed the new limit.
+   Raise the limit to upload a single larger file. Low disk space stops writes while preserving pending work;
+   free space and select **Sync now** to retry. Already cached files remain readable.
+   **Verify uploaded contents** is enabled per connection by default. Axes uses a stored-resource SHA-256 digest
+   when provided with a matching `Content-Location`; otherwise it downloads and compares the bytes. Disabling
+   verification avoids the extra download when the server returns a strong ETag. A mismatch keeps the pending
+   source and snapshot and waits for **Sync now** before retrying. Failed transfers defer destructive operations.
+   FreeFileSync `.ffs_db`, `.ffs_lock` and `.ffs_tmp` files and temporary folder trees are ignored, including
+   during shared-folder import. An external edit made during an upload stays local and queues another revision.
 
 ## Current limits
 
