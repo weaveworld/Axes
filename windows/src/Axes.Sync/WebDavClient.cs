@@ -250,7 +250,7 @@ public sealed class WebDavClient
     }
 
     private (Dictionary<string, RemoteEntry?> Children, bool SupportsSync, bool More, string? Token) ReadListing(
-        XDocument document, Uri folder, bool report, Regex? excluded)
+        XDocument document, Uri folder, bool report, Regex? excluded, bool includeFileSelf = false)
     {
         XNamespace dav = "DAV:";
         if (document.Root?.Name != dav + "multistatus")
@@ -281,7 +281,7 @@ public sealed class WebDavClient
             var properties = item.Elements(dav + "propstat")
                 .Where(p => p.Element(dav + "status")!.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1] == "200")
                 .SelectMany(p => p.Element(dav + "prop")!.Elements()).ToList();
-            if (self)
+            if (self && !includeFileSelf)
             {
                 foundSelf = true;
                 if (!properties.Any(p => p.Name == dav + "resourcetype" && p.Element(dav + "collection") is not null))
@@ -302,7 +302,7 @@ public sealed class WebDavClient
                 continue;
             var expectedParent = path.Contains('/') ? path[..path.LastIndexOf('/')] + '/' : "";
             var actualParent = Uri.UnescapeDataString(Root.MakeRelativeUri(folder).ToString());
-            if (!expectedParent.Equals(actualParent, StringComparison.Ordinal))
+            if (!self && !expectedParent.Equals(actualParent, StringComparison.Ordinal))
                 throw new IOException($"WebDAV returned a resource outside the requested directory: {path}");
             if (properties.Count == 0 && status != "404")
                 throw new IOException($"Cannot read WebDAV resource properties: {path}");
@@ -316,7 +316,7 @@ public sealed class WebDavClient
             if (!children.TryAdd(path, entry))
                 throw new IOException($"Remote names collide on Windows: {path}");
         }
-        if (!report && !foundSelf)
+        if (!report && !foundSelf && !includeFileSelf)
             throw new IOException("Incomplete WebDAV directory listing; synchronization was stopped.");
         return (children, supportsSync, more, document.Root.Element(dav + "sync-token")?.Value);
     }
@@ -528,6 +528,37 @@ public sealed class WebDavClient
                 HttpStatusCode.RequestTimeout);
         }
         finally { transfers.TryRemove(transfer, out _); }
+    }
+
+    public async Task<RemoteEntry?> StatAsync(string path, CancellationToken cancellationToken)
+    {
+        var uri = new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString)));
+        using var request = new HttpRequestMessage(new HttpMethod("PROPFIND"), uri);
+        request.Headers.Add("Depth", "0");
+        request.Content = new StringContent("""
+            <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>
+            <d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>
+            """, Encoding.UTF8, "application/xml");
+        using var response = await SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        response.EnsureSuccessStatusCode();
+        return ReadListing(XDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken)),
+            uri, false, null, true).Children.GetValueOrDefault(path);
+    }
+
+    public async Task MoveAsync(string source, string destination, string etag, CancellationToken cancellationToken)
+    {
+        if (etag.StartsWith("W/", StringComparison.Ordinal))
+            throw new IOException("A strong ETag is required to safely rename a remote file.");
+        using var request = new HttpRequestMessage(new HttpMethod("MOVE"),
+            new Uri(Root, string.Join('/', source.Split('/').Select(Uri.EscapeDataString))));
+        request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
+        request.Headers.Add("Destination", new Uri(Root,
+            string.Join('/', destination.Split('/').Select(Uri.EscapeDataString))).AbsoluteUri);
+        request.Headers.Add("Overwrite", "F");
+        using var response = await SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
     }
 
     public async Task DeleteAsync(string path, string? etag, CancellationToken cancellationToken)

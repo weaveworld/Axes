@@ -62,6 +62,10 @@ public sealed partial class SyncState : IDisposable
                     revision TEXT NOT NULL, next_attempt INTEGER);
                 CREATE TABLE IF NOT EXISTS deletion_review (path TEXT PRIMARY KEY COLLATE PATH,
                     side TEXT NOT NULL, version TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS local_observations (path TEXT PRIMARY KEY COLLATE PATH,
+                    length INTEGER NOT NULL, ticks INTEGER NOT NULL, id TEXT, hash TEXT NOT NULL, checked_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS file_moves (source TEXT PRIMARY KEY COLLATE PATH,
+                    target TEXT NOT NULL, hash TEXT NOT NULL, etag TEXT NOT NULL, id TEXT, modified INTEGER);
                 """;
             if (!readOnly)
                 command.ExecuteNonQuery();

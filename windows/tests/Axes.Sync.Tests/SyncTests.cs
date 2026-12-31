@@ -920,6 +920,7 @@ public sealed partial class SyncTests : IAsyncLifetime
     [Fact]
     public async Task FailedFolderRenamePreservesOriginalUntilCopySucceeds()
     {
+        server.SupportsMove = false;
         var folder = Path.Combine(localFolder, "old");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "file.txt"), "preserve");
@@ -1392,6 +1393,7 @@ public sealed partial class SyncTests : IAsyncLifetime
     [InlineData(false)]
     public async Task FailedRenameTransferDefersDeletionOfTheOldName(bool localRename)
     {
+        server.SupportsMove = false;
         File.WriteAllText(Path.Combine(localFolder, "old.txt"), "keep until copied");
         await engine.SyncOnceAsync();
         if (localRename)

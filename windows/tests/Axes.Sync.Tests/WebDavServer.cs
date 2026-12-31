@@ -25,6 +25,8 @@ internal sealed class WebDavServer : IAsyncDisposable
     public ConcurrentQueue<string> Requests { get; } = [];
     public ConcurrentQueue<string> DownloadRanges { get; } = [];
     public bool IgnoreRanges { get; set; }
+    public bool SupportsMove { get; set; } = true;
+    public bool DropMoveResponse { get; set; }
     public bool SupportsLocks { get; set; } = true;
     public Action<string>? BeforeLock { get; set; }
     private readonly ConcurrentDictionary<string, string> locks = new();
@@ -106,6 +108,20 @@ internal sealed class WebDavServer : IAsyncDisposable
             }
             if (method is "PROPFIND" or "REPORT")
             {
+                if (method == "PROPFIND" && context.Request.Headers["Depth"] == "0" && Files.TryGetValue(path, out var stat))
+                {
+                    context.Response.StatusCode = 207;
+                    await context.Response.WriteAsync(new XElement(XName.Get("multistatus", "DAV:"),
+                        new XElement(XName.Get("response", "DAV:"),
+                            new XElement(XName.Get("href", "DAV:"), context.Request.Path.Value),
+                            new XElement(XName.Get("propstat", "DAV:"),
+                                new XElement(XName.Get("prop", "DAV:"), new XElement(XName.Get("resourcetype", "DAV:")),
+                                    new XElement(XName.Get("getetag", "DAV:"), stat.ETag),
+                                    new XElement(XName.Get("getcontentlength", "DAV:"), Encoding.UTF8.GetByteCount(stat.Content)),
+                                    new XElement(XName.Get("getlastmodified", "DAV:"), stat.Modified?.UtcDateTime.ToString("R"))),
+                                new XElement(XName.Get("status", "DAV:"), "HTTP/1.1 200 OK")))).ToString());
+                    return;
+                }
                 if (BeforeListing is not null)
                     await BeforeListing(path);
                 DuringListing?.Invoke();
@@ -282,6 +298,18 @@ internal sealed class WebDavServer : IAsyncDisposable
                         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(
                             WrongUploadDigest ? "other bytes" : Files[path].Content))) + ":";
                 }
+                return;
+            }
+            if (method == "MOVE")
+            {
+                if (!SupportsMove) { context.Response.StatusCode = 405; return; }
+                var target = Uri.UnescapeDataString(new Uri(context.Request.Headers["Destination"].ToString()).AbsolutePath[5..]);
+                if (!Files.TryGetValue(path, out var source)) { context.Response.StatusCode = 404; return; }
+                if (context.Request.Headers.IfMatch != source.ETag || context.Request.Headers["Overwrite"] != "F" ||
+                    !Files.TryAdd(target, source)) { context.Response.StatusCode = 412; return; }
+                Files.TryRemove(path, out _);
+                if (DropMoveResponse) { DropMoveResponse = false; context.Abort(); return; }
+                context.Response.StatusCode = 201;
                 return;
             }
             if (method == "DELETE")

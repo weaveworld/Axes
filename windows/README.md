@@ -40,6 +40,12 @@ records and payloads are preserved by additive database changes. Automatic trans
 across restart; permission failures wait for a changed revision or **Sync now**. Interrupted full-file downloads retain
 their partial bytes and strong ETag and resume with validated HTTP ranges, falling back to a complete download when
 the server ignores ranges. These temporary files remain subject to the free-space reserve.
+
+Background Windows scans reuse hashes only while size, full-resolution local time and NTFS identity match a verified
+observation. Startup, manual checks and watcher-overflow recovery read contents again; observations expire after one day.
+File renames with unchanged bytes and dates use conditional DAV MOVE where available, with a durable rename journal.
+Unsupported servers retain the copy-before-delete flow. Transfer selection interleaves small and large files within
+the existing shared concurrency limit.
 They cover two-way synchronization, offline/restart recovery, lost upload responses, partial downloads,
 concurrent edits, conditional-write races, exclusions, deletion ordering, path safety and the console host.
 They do not require access to your WebDAV accounts.

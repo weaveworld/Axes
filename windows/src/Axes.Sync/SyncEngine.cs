@@ -19,6 +19,7 @@ public sealed class SyncEngine : IDisposable
     private readonly FileStream folderLock;
     private readonly SemaphoreSlim gate = new(1, 1);
     private int pollOffset;
+    private bool moveSupported = true;
     public string LocalFolder { get; }
     public string StateDirectory { get; }
     public SyncState State { get; }
@@ -279,6 +280,7 @@ public sealed class SyncEngine : IDisposable
             var directories = State.ReadDirectories();
             var pending = State.ReadPending();
             var retries = State.ReadRetries();
+            var observations = State.ReadObservations();
             var blocked = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             var local = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var localModified = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -325,7 +327,20 @@ public sealed class SyncEngine : IDisposable
                             local.Add(path, UnhashedLocal);
                             continue;
                         }
-                        local.Add(path, Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)));
+                        var ticks = File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks;
+                        var id = LocalFileId(path);
+                        if (backgroundPoll && changes is null && id is not null &&
+                            observations.TryGetValue(path, out var observed) && observed.Hash == files[path].Hash &&
+                            observed.Length == stream.Length && observed.Ticks == ticks && observed.FileId == id &&
+                            observed.CheckedAt > DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeMilliseconds())
+                            local.Add(path, observed.Hash);
+                        else
+                        {
+                            var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
+                            local.Add(path, hash);
+                            State.Observe(path, new LocalObservation(stream.Length, ticks, id, hash,
+                                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+                        }
                     }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                         System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException)
@@ -504,6 +519,98 @@ public sealed class SyncEngine : IDisposable
                     State.SetDirectory(path, true);
             }
 
+            var movesToCheck = State.ReadMoves().ToList();
+            if (moveSupported)
+            {
+                var missingIds = files.Values.Where(p => p.FileId is not null && !local.ContainsKey(p.Path) &&
+                        !excluded.IsMatch(p.Path)).GroupBy(p => p.FileId!).Where(g => g.Count() == 1)
+                    .ToDictionary(g => g.Key, g => g.Single());
+                foreach (var target in local.Keys.Where(p => !files.ContainsKey(p) && !remoteEntries.ContainsKey(p)).ToArray())
+                {
+                    if (movesToCheck.Any(m => m.Target.Equals(target, StringComparison.OrdinalIgnoreCase)) ||
+                        pending.GetValueOrDefault(target)?.Payload is not null ||
+                        cloud?.Inspect(GetLocalPath(target)).IsPartial == true ||
+                        LocalFileId(target) is not { } id || !missingIds.TryGetValue(id, out var source) ||
+                        source.ETag is null || source.ETag.StartsWith("W/", StringComparison.Ordinal) ||
+                        source.Hash.StartsWith("cloud:", StringComparison.Ordinal) ||
+                        remoteEntries.GetValueOrDefault(source.Path)?.ETag != source.ETag ||
+                        pending.GetValueOrDefault(source.Path) is { Payload: not null } ||
+                        source.Modified != localModified[target])
+                        continue;
+                    await using var stream = new FileStream(GetLocalPath(target), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
+                    local[target] = hash;
+                    if (hash != source.Hash)
+                        continue;
+                    var move = new FileMove(source.Path, target, hash, source.ETag, id, source.Modified);
+                    State.QueueMove(move);
+                    movesToCheck.Add(move);
+                }
+            }
+            foreach (var move in movesToCheck)
+            {
+                if (!Included(move.Source) && !Included(move.Target))
+                    continue;
+                if (respectRetryDelay && !retryVerification && retries.TryGetValue(move.Target, out var moveRetry) &&
+                    moveRetry.Revision == "move:" + move.Source + "\n" + move.Target &&
+                    (moveRetry.NextAttempt is null || moveRetry.NextAttempt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
+                {
+                    blocked.TryAdd(move.Source, 0);
+                    blocked.TryAdd(move.Target, 0);
+                    continue;
+                }
+                try
+                {
+                    var source = await remote.StatAsync(move.Source, cancellationToken);
+                    var target = await remote.StatAsync(move.Target, cancellationToken);
+                    if (source is not null && source.ETag == move.ETag && target is null &&
+                        local.ContainsKey(move.Target) && LocalFileId(move.Target) == move.FileId)
+                    {
+                        await using var stream = new FileStream(GetLocalPath(move.Target), FileMode.Open, FileAccess.Read, FileShare.Read);
+                        if (Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)) != move.Hash)
+                        {
+                            State.FinishMove(move, null, false);
+                            continue;
+                        }
+                        await remote.MoveAsync(move.Source, move.Target, move.ETag, cancellationToken);
+                        target = await remote.StatAsync(move.Target, cancellationToken);
+                    }
+                    else if (source is not null || target is null || target.IsDirectory ||
+                        (await remote.HashAsync(move.Target, target.ETag, cancellationToken)).Hash != move.Hash)
+                    {
+                        State.FinishMove(move, null, false);
+                        continue;
+                    }
+                    if (target is null || target.IsDirectory)
+                        throw new IOException("Cannot confirm the renamed remote file.");
+                    State.FinishMove(move, target.ETag, true);
+                    files.Remove(move.Source);
+                    files[move.Target] = new SyncedFile(move.Target, move.Hash, target.ETag, move.FileId, move.Modified);
+                    pending.Remove(move.Source);
+                    pending.Remove(move.Target);
+                    remoteEntries.Remove(move.Source);
+                    remoteEntries[move.Target] = target;
+                    if (local.GetValueOrDefault(move.Target) == UnhashedLocal)
+                    {
+                        await using var current = new FileStream(GetLocalPath(move.Target), FileMode.Open, FileAccess.Read, FileShare.Read);
+                        local[move.Target] = Convert.ToHexString(await SHA256.HashDataAsync(current, cancellationToken));
+                    }
+                    cloud?.MarkInSync(move.Target, target.ETag, move.Hash, cloud.Inspect(GetLocalPath(move.Target)).IsPinned);
+                    log?.Invoke($"Renamed remotely: {move.Source} → {move.Target}");
+                }
+                catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
+                {
+                    moveSupported = false;
+                    State.FinishMove(move, null, false);
+                }
+                catch (Exception error) when (error is IOException or HttpRequestException)
+                {
+                    blocked.TryAdd(move.Source, 0);
+                    blocked.TryAdd(move.Target, 0);
+                    DeferFile(move.Target, error, "move:" + move.Source + "\n" + move.Target);
+                }
+            }
+
             var uploaded = 0;
             var downloaded = 0;
             var deleted = 0;
@@ -529,7 +636,7 @@ public sealed class SyncEngine : IDisposable
                 .ThenBy(p => pending.GetValueOrDefault(p)?.Payload is null)
                 .ThenBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
             // Approval is attached to each exact deletion, so a partially completed batch can resume after restart.
-            var deletionCandidates = paths.Where(p => !excluded.IsMatch(p) && files.TryGetValue(p, out var old) &&
+            var deletionCandidates = paths.Where(p => !excluded.IsMatch(p) && !blocked.ContainsKey(p) && files.TryGetValue(p, out var old) &&
                     (!local.ContainsKey(p) && remoteEntries.TryGetValue(p, out var entry) && old.ETag == entry.ETag ||
                      !remoteEntries.ContainsKey(p) && local.GetValueOrDefault(p) == old.Hash &&
                      (old.Modified is null || old.Modified == localModified.GetValueOrDefault(p))))
@@ -898,8 +1005,14 @@ public sealed class SyncEngine : IDisposable
             }
             var deletions = paths.Where(p => files.ContainsKey(p) &&
                 (!local.ContainsKey(p) || !remoteEntries.ContainsKey(p))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var ordered = paths.Where(p => !deletions.Contains(p)).OrderBy(p => local.ContainsKey(p) ?
+                new FileInfo(GetLocalPath(p)).Length : remoteEntries.GetValueOrDefault(p)?.Length ?? 0).ToArray();
+            var fairPaths = new List<string>(ordered.Length);
+            // Admit a large file every fourth selection; small work remains responsive without starving large files.
+            for (int first = 0, last = ordered.Length - 1; first <= last;)
+                fairPaths.Add(fairPaths.Count % 4 == 3 ? ordered[last--] : ordered[first++]);
             ProgressChanged?.Invoke("Synchronizing files");
-            await Parallel.ForEachAsync(paths.Where(p => !deletions.Contains(p)), new ParallelOptions
+            await Parallel.ForEachAsync(fairPaths, new ParallelOptions
             {
                 MaxDegreeOfParallelism = transfers.MaximumTransfers,
                 CancellationToken = cancellationToken

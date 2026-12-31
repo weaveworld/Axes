@@ -6,6 +6,70 @@ namespace Axes.Sync.Tests;
 public sealed partial class SyncTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task VerifiedFileRenameUsesMoveAndRecoversOrFallsBack(bool dropResponse, bool unsupported)
+    {
+        File.WriteAllText(Path.Combine(localFolder, "old.bin"), new string('x', 100_000));
+        await engine.SyncOnceAsync();
+        File.Move(Path.Combine(localFolder, "old.bin"), Path.Combine(localFolder, "new.bin"));
+        server.DropMoveResponse = dropResponse;
+        server.SupportsMove = !unsupported;
+        server.Requests.Clear();
+        await engine.SyncOnceAsync();
+        if (dropResponse)
+        {
+            Assert.Single(engine.State.ReadMoves());
+            engine.Dispose();
+            engine = new SyncEngine(localFolder, new WebDavClient(http, server.Root));
+            await engine.SyncOnceAsync();
+        }
+        Assert.Equal("new.bin", Assert.Single(server.Files).Key);
+        Assert.Equal("new.bin", Assert.Single(engine.State.ReadFiles()).Key);
+        Assert.Empty(engine.State.ReadMoves());
+        Assert.Empty(engine.State.ReadPending());
+        Assert.Contains("MOVE old.bin", server.Requests);
+        if (!unsupported) Assert.DoesNotContain("PUT new.bin", server.Requests);
+    }
+
+    [Fact]
+    public async Task ChangedContentAfterRenameUsesTheExistingUploadFlow()
+    {
+        File.WriteAllText(Path.Combine(localFolder, "old.txt"), "first");
+        await engine.SyncOnceAsync();
+        File.Move(Path.Combine(localFolder, "old.txt"), Path.Combine(localFolder, "new.txt"));
+        File.WriteAllText(Path.Combine(localFolder, "new.txt"), "edited");
+        server.Requests.Clear();
+        await engine.SyncOnceAsync();
+        Assert.Equal("edited", server.Files["new.txt"].Content);
+        Assert.DoesNotContain("MOVE old.txt", server.Requests);
+    }
+
+    [Fact]
+    public async Task MetadataFastPathKeepsDailyAuditsAndManualVerification()
+    {
+        var path = Path.Combine(localFolder, "scan.txt");
+        File.WriteAllText(path, "first");
+        await engine.SyncOnceAsync();
+        await engine.SyncOnceAsync();
+        var observed = engine.State.ReadObservations()["scan.txt"];
+        Assert.Equal(0, (await engine.SyncOnceAsync(backgroundPoll: true)).Uploaded);
+        Assert.Equal(observed, engine.State.ReadObservations()["scan.txt"]);
+        File.WriteAllText(path, "other");
+        File.SetLastWriteTimeUtc(path, new DateTime(observed.Ticks, DateTimeKind.Utc));
+        await engine.SyncOnceAsync(backgroundPoll: true);
+        Assert.Equal("first", server.Files["scan.txt"].Content);
+        engine.State.Observe("scan.txt", observed with { CheckedAt = 0 });
+        Assert.Equal(1, (await engine.SyncOnceAsync(backgroundPoll: true)).Uploaded);
+        Assert.Equal("other", server.Files["scan.txt"].Content);
+        File.WriteAllText(path, "third");
+        File.SetLastWriteTimeUtc(path, new DateTime(observed.Ticks, DateTimeKind.Utc));
+        Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
+        Assert.Equal("third", server.Files["scan.txt"].Content);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task InterruptedDownloadResumesAfterRestartOrSafelyReplacesWhenRangeIgnored(bool ignoreRange)
