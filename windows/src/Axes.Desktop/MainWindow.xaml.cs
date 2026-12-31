@@ -318,6 +318,20 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ReviewDeletions(object sender, RoutedEventArgs e)
+    {
+        if (selected is null || !sessions.TryGetValue(selected.Id, out var session) || session.Status.Deletions is not { Length: > 0 } review)
+            return;
+        var local = review.Count(p => p.Side == "local");
+        var message = $"Delete {local} local items and {review.Length - local} server items?\n\n" +
+            string.Join("\n", review.Take(12).Select(p => $"{p.Side}: {p.Path}")) +
+            (review.Length > 12 ? $"\n… and {review.Length - 12} more" : "") +
+            "\n\nOther synchronization can continue while these deletions wait.";
+        if (System.Windows.MessageBox.Show(this, message, "Review planned deletions", MessageBoxButton.YesNo,
+            MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+            session.ApproveDeletions(review);
+    }
+
     private async void KeepLocal(object sender, RoutedEventArgs e)
     {
         if (selected is null || !sessions.TryGetValue(selected.Id, out var session) || session.Cloud is null)
@@ -370,6 +384,7 @@ public partial class MainWindow : Window
             tray.Text = tip;
         sessions.TryGetValue(selected.Id, out var session);
         var status = states.GetValueOrDefault(selected.Id);
+        ReviewDeletionsButton.Visibility = status?.Deletions?.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         var transfer = status?.Transfer;
         TransferPath.Visibility = TransferBar.Visibility = transfer is null ? Visibility.Collapsed : Visibility.Visible;
         if (transfer is null)

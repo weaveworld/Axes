@@ -29,6 +29,98 @@ import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class RepositoryTest {
+    @Test fun freeUploadSlotIsRefilledBeforeSlowPeersFinish() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "pool-source").apply { writeText("bytes") }
+        repeat(5) { repository.importFile(connectionId, "", "pool-$it.txt", source) }
+        val firstTwo = java.util.concurrent.atomic.AtomicInteger()
+        val fourth = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT") {
+                    val count = firstTwo.incrementAndGet()
+                    if (count <= 2) check(release.await(15, TimeUnit.SECONDS))
+                    if (count >= 4) fourth.countDown()
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try { assertTrue(fourth.await(10, TimeUnit.SECONDS)) } finally { release.countDown() }
+        assertTrue(withTimeout(20_000) { syncing.await() })
+        assertEquals(5, files.size)
+    }
+
+    @Test fun anotherConnectionUsesAFreeSlotWhileItsPeerStillHasBlockedUploads() = runBlocking(Dispatchers.IO) {
+        val second = repository.addConnection("Z second connection", server.url("/").toString(), "", "")
+        val source = File(context.filesDir, "fair-source").apply { writeText("bytes") }
+        repeat(8) { repository.importFile(connectionId, "", "main-$it.txt", source) }
+        repository.importFile(second, "", "other.txt", source)
+        val main = java.util.concurrent.atomic.AtomicInteger()
+        val other = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT" && request.path == "/other.txt") other.countDown()
+                if (request.method == "PUT" && request.path!!.startsWith("/main-") && main.incrementAndGet() <= 2)
+                    check(release.await(15, TimeUnit.SECONDS))
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try { assertTrue(other.await(10, TimeUnit.SECONDS)) } finally { release.countDown() }
+        assertTrue(withTimeout(20_000) { syncing.await() })
+        assertEquals(9, files.size)
+        assertTrue(database.dao().operations(second).isEmpty())
+    }
+
+    @Test fun retryStateAndSnapshotSurviveRestartAndManualRetry() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "retry-source").apply { writeText("pending bytes") }
+        repository.importFile(connectionId, "", "retry.txt", source)
+        rejectUploads = true
+        assertFalse(repository.sync())
+        val operation = database.dao().operations(connectionId).single()
+        assertTrue(operation.nextAttempt!! > System.currentTimeMillis())
+        val payload = File(context.filesDir, "pending/${operation.payload}")
+        assertEquals("pending bytes", payload.readText())
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals(operation, database.dao().operations(connectionId).single())
+        rejectUploads = false
+        synchronized(requests) { requests.clear() }
+        repository.sync(background = true)
+        assertFalse(requests.contains("PUT retry.txt"))
+        assertTrue(payload.exists())
+        assertTrue(repository.sync(retryPending = true, background = true))
+        assertEquals("pending bytes", files["retry.txt"]!!.first)
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun largeExplicitDeletionBatchNeedsReviewAcrossRestart() = runBlocking(Dispatchers.IO) {
+        repeat(20) { files["delete-$it.txt"] = "keep" to "\"version-$it\"" }
+        repository.refresh(connectionId, "")
+        database.dao().documents(connectionId).forEach { document ->
+            database.dao().put(Operation(UUID.randomUUID().toString(), document.id, connectionId, "DELETE", document.path,
+                baseEtag = document.etag))
+        }
+        assertFalse(repository.sync())
+        assertEquals(20, files.size)
+        val review = database.dao().operations(connectionId)
+        assertTrue(review.all { it.reviewRequired && !it.deletionApproved })
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals(review, database.dao().operations(connectionId))
+        assertFalse(repository.sync())
+        repository.approveDeletions(review)
+        assertTrue(repository.sync())
+        assertTrue(files.isEmpty())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
     private lateinit var context: Context
     private lateinit var database: AxesDatabase
     private lateinit var repository: Repository
@@ -255,6 +347,7 @@ class RepositoryTest {
         assertFalse(repository.sync())
         val operation = database.dao().documentOperations(id).single()
         assertEquals("UPLOAD_VERIFY", operation.kind)
+        assertNull(operation.automaticRetryAt)
         assertEquals(original, File(context.filesDir, "pending/${operation.payload}").readText())
         assertEquals(original, repository.cachedFile(id).readText())
         val before = requests.count { it.startsWith("PUT ") }

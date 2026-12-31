@@ -108,8 +108,10 @@ artifact to exercise a consistent release identity on a disposable emulator.
 Run `./test-upgrade.ps1 -PreviousApk <older-apk> -Serial emulator-5580` on a disposable emulator without Axes data.
 The test seeds the older app, replaces it with the signed release, checks settings, credentials, offline files,
 the sync token and queued bytes, and then resumes the pending upload. It never uninstalls between the two versions.
-Room schema version 3 adds the observed local date with an additive migration. Existing accounts, cache records,
+Room schema version 4 adds durable retry deadlines and deletion review with an additive migration. Existing accounts, cache records,
 pending sources and snapshots are retained. Future schema changes also require this upgrade test.
+When a repository API changed between versions, pass `-PreviousTestsApk <tests-built-from-the-old-tag>` so the seed
+phase uses its matching instrumentation; the verification phase always uses the current tests.
 Do not enable destructive migration or delete the existing database during startup.
 
 ## Tests
@@ -186,6 +188,19 @@ and safe repair of an identical cached copy. Keep credentials out of build outpu
    source and snapshot and waits for **Sync now** before retrying. Failed transfers defer destructive operations.
    FreeFileSync `.ffs_db`, `.ffs_lock` and `.ffs_tmp` files and temporary folder trees are ignored, including
    during shared-folder import. An external edit made during an upload stays local and queues another revision.
+7. Download checkpoints retain partial bytes and a strong ETag across process restarts. Axes validates the returned
+   byte range before appending, and replaces the partial copy when the server ignores ranges. Queued uploads retain
+   per-file retry deadlines; permission failures wait for a changed revision or **Sync now**. Explicit server deletion
+   batches wait for review at 100 files, or all tracked files when at least 20 are affected. Approval applies only to
+   the reviewed operation IDs and ETags. Unrelated transfers continue while deletion approval waits.
+8. **Transfer settings** also offers unmetered-network and charging-only preferences for background synchronization.
+   **Sync now** runs when connected and overrides those background preferences. Long-running workers show progress
+   with **Stop this run**; cancellation closes active transfer sockets while preserving pending sources and checkpoints.
+9. Background shared-file checks reuse a hash while size, full local modification time and file identity match a
+   verified observation. Startup, manual checks and daily audits read contents again. Missing or unstable provider
+   metadata falls back to content checks. Independent connections share the same transfer limit; fixed upload workers
+   refill available slots and interleave small and large files, retaining metadata-operation barriers and draining
+   existing upload snapshots before staging new sources.
 
 ## Current limits
 
@@ -197,8 +212,9 @@ and safe repair of an identical cached copy. Keep credentials out of build outpu
    Use **Edit in another app** to save back, or edit an existing tracked shared file and synchronize it afterwards.
    Shared files are visible to file browsers and media players with permission to read that device folder.
    Use **Sync offline changes** to import new files and folders placed in shared storage, or upload individual files in Axes.
-3. Large transfers use WorkManager and can be deferred or interrupted by Android. Resumable HTTP uploads,
-   foreground transfer notifications, certificate exceptions and non-Basic authentication are not implemented.
+3. Large transfers use WorkManager foreground notifications with progress and **Stop this run**. Android can still defer
+   work or stop the process; validated HTTP download checkpoints survive interruption. Resumable HTTP uploads,
+   certificate exceptions and non-Basic authentication are not implemented.
 4. The first UI uses the light theme. Physical devices, unusual DAV servers and long-running background behavior
    need broader testing before a production release.
 

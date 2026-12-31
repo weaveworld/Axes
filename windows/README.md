@@ -8,7 +8,7 @@ No rclone, WinFsp or Visual Studio installation is required.
 ## Included
 
 1. Multiple independent WebDAV connections, each with a separate local folder and its own synchronization state.
-2. Recursive, two-way file and folder synchronization using PROPFIND, GET, PUT, MKCOL and DELETE.
+2. Recursive, two-way file and folder synchronization using PROPFIND, GET, PUT, MKCOL, MOVE and DELETE.
 3. SQLite baselines and a persistent pending queue. Upload snapshots are created only when a transfer starts.
 4. Conditional writes/deletes to detect remote changes, requiring the server to enforce preconditions atomically.
 5. Conflict copies, recovery files, restart reconciliation and individual retries for temporary file failures.
@@ -33,6 +33,19 @@ dotnet test Axes.slnx -c Release --no-build
 ```
 
 Tests run against an isolated loopback WebDAV server using real HTTP requests and temporary local folders.
+
+Large deletion batches (100 items, or all tracked items when at least 20 are affected) wait for **Review deletions**.
+Approval records the specific paths and versions and survives restart; unrelated uploads continue. Pending upload
+records and payloads are preserved by additive database changes. Automatic transfer retries retain their deadlines
+across restart; permission failures wait for a changed revision or **Sync now**. Interrupted full-file downloads retain
+their partial bytes and strong ETag and resume with validated HTTP ranges, falling back to a complete download when
+the server ignores ranges. These temporary files remain subject to the free-space reserve.
+
+Background Windows scans reuse hashes only while size, full-resolution local time and NTFS identity match a verified
+observation. Startup, manual checks and watcher-overflow recovery read contents again; observations expire after one day.
+File renames with unchanged bytes and dates use conditional DAV MOVE where available, with a durable rename journal.
+Unsupported servers retain the copy-before-delete flow. Transfer selection interleaves small and large files within
+the existing shared concurrency limit.
 They cover two-way synchronization, offline/restart recovery, lost upload responses, partial downloads,
 concurrent edits, conditional-write races, exclusions, deletion ordering, path safety and the console host.
 They do not require access to your WebDAV accounts.
@@ -132,7 +145,7 @@ location when running an unpacked build. The installer provides a stable locatio
    If a later local edit or undo supersedes an unconfirmed PUT, Axes verifies the server bytes before retrying.
    Upload snapshots are checked against their saved hash before transmission. A changed ETag with unchanged
    content does not conflict with a local edit when the baseline hash is known.
-   Whole-file downloads reject partial responses and inconsistent lengths. A listing must succeed before its paths are reconciled.
+   Downloads validate expected lengths and resumed byte ranges. A listing must succeed before its paths are reconciled.
    Upload snapshots retain the source file's modified date across retries and restarts. PUT sends it as a UTC
    `Last-Modified` header with second precision; preserving it remotely requires a server that accepts this upload hint.
    Downloads retain the date returned with their bytes. The local date is saved alongside the content baseline.
@@ -162,14 +175,16 @@ location when running an unpacked build. The installer provides a stable locatio
    filesystem changes and a database commit. Recovery files are not cleaned automatically. Clean, unpinned cloud
    files can instead discard their old cache when updated; dirty files retain the normal conflict/recovery protection.
 6. New/updated transfers run before deletions. A failed transfer defers deletions for that connection until a later pass,
-   protecting the old copy when a rename's new copy cannot yet be transferred. Renames use copy/delete, not MOVE.
+   protecting the old copy when a rename's new copy cannot yet be transferred. Verified file renames use conditional
+   MOVE, including a path-only Destination retry for reverse proxies; other renames retain copy-before-delete.
 7. `excludedPaths` contains relative file paths or folder prefixes, with case-insensitive matching and `/` separators.
    Excluding a folder leaves existing copies and baselines intact; it does not delete either side.
    Pending operations under an excluded path are retained but are not executed while excluded.
 8. Each local root reserves `.axes-sync` for its database, lock, transfer snapshots and recovery files.
    It is never synchronized. Axes rejects junctions and symbolic links in these storage locations.
    Startup moves unreferenced upload snapshots to `recovery/unreferenced-uploads` and removes abandoned download
-   temporaries. Superseded upload revisions are deleted only when their bytes are proven redundant; uncertain
+   temporaries. Version-bound `.part` download checkpoints survive restart, including Explorer hydration.
+   Superseded upload revisions are deleted only when their bytes are proven redundant; uncertain
    revisions move to recovery. Do not edit this folder while Axes runs. A folder lock prevents two writers
    using the same root; the database also rejects reassignment to a different remote URL or account.
 9. Up to three file transfers run concurrently, sharing a limit across connections and Explorer downloads.
@@ -190,7 +205,8 @@ location when running an unpacked build. The installer provides a stable locatio
 
 1. The CLI's `watch` command polls both sides. The desktop also uses Windows filesystem notifications.
    Ordinary or dirty files are hashed. Unchanged Cloud Files placeholders use Windows' in-sync state without
-   downloading their contents. Interrupted file transfers restart from the beginning.
+   downloading their contents. Interrupted uploads restart from the beginning; downloads resume with a strong ETag
+   and validated HTTP byte ranges, including Explorer hydration.
 2. Strong ETags are required to overwrite or delete remote files safely. Servers without them can be read and
    accept new files, but unsafe updates/deletions remain pending with an error. Weak/missing ETags require full reads
    to detect remote content changes. Servers must enforce HTTP preconditions atomically with the write or deletion;
@@ -206,12 +222,12 @@ location when running an unpacked build. The installer provides a stable locatio
    file/directory type conflicts stop the affected pass instead of guessing how to map them.
 5. Transfer snapshots and recovery copies need local disk space. The staging limit bounds new upload copies;
    it does not limit downloaded/pinned files or recovery copies. There is no automatic recovery cleanup.
-   The desktop queues locked files and retries temporary failures after 2, 4 and 8 seconds, unless a normal
-   sync checks them sooner. An unreadable file does not stop unrelated transfers or deletions.
+   The desktop queues locked files and uses increasing, persistent retry delays capped below five minutes.
+   Permission failures wait for a changed revision or **Sync now**. An unreadable file does not stop unrelated transfers or deletions.
    Windows rename notifications link both paths for retries. Axes also records NTFS file IDs to recognize a
    renamed file after restart, even if its length has changed. If identity is unavailable during a lock, Axes
    conservatively defers deletion. Failed transfers retry on subsequent polls.
-   Interrupted file transfers restart from the beginning. Hydration stages
+   Interrupted uploads restart from the beginning. Hydration stages
    a whole remote file before transferring its bytes to Windows; downloads are not streamed directly from the server.
 6. A remote change between polling and opening can fail that open. The desktop requests a metadata refresh when
    synchronization is active. If paused, use **Sync now** or **Resume**, then retry opening after synchronization
@@ -285,7 +301,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.4.20261231-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.5.20270101-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -301,13 +317,13 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Release workflow can be run manually to produce downloadable build artifacts. Pushing a version tag matching
-the shared version (for example `@1.4.20261231`) builds/tests both ports and attaches the Windows installer, signed
+the shared version (for example `@1.5.20270101`) builds/tests both ports and attaches the Windows installer, signed
 Android APK and their checksums to a GitHub Release after both builds pass. Configure the Android signing secrets
 as described in `android/README.md`. The Windows installer is unsigned; Windows code signing requires a separately
 configured signing identity. To add missing assets to an existing release, run Release with `release_tag` set to
 its tag. Existing assets are kept.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.4.0.0` and `FileVersion` splits the date as `1.4.2026.1231`.
+so `AssemblyVersion` is `1.5.0.0` and `FileVersion` splits the date as `1.5.2027.101`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
 Upgrades reuse the stable `AppId=Axes`, previous installation directory and startup preference. Setup stops Axes

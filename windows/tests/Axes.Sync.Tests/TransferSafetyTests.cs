@@ -398,6 +398,7 @@ public sealed partial class SyncTests
         Assert.Equal(1, (await engine.SyncOnceAsync()).Failed);
         var pending = engine.State.ReadPending()["document.json"];
         Assert.Equal("VerificationFailed", pending.Kind);
+        Assert.Null(engine.State.ReadRetries()["document.json"].NextAttempt);
         Assert.Equal(original, File.ReadAllText(pending.Payload!));
         server.Requests.Clear();
         Assert.Equal(new SyncResult(0, 0, 0, 0, 1), await engine.SyncOnceAsync());

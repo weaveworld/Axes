@@ -1,8 +1,9 @@
-param([Parameter(Mandatory)][string]$PreviousApk, [Parameter(Mandatory)][string]$Serial)
+param([Parameter(Mandatory)][string]$PreviousApk, [Parameter(Mandatory)][string]$Serial, [string]$PreviousTestsApk)
 
 $ErrorActionPreference = 'Stop'
 if (!$Serial.StartsWith('emulator-')) { throw 'Use a disposable emulator for upgrade checks.' }
 $PreviousApk = (Resolve-Path -LiteralPath $PreviousApk).Path
+if ($PreviousTestsApk) { $PreviousTestsApk = (Resolve-Path -LiteralPath $PreviousTestsApk).Path }
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
 $adb = Join-Path $sdk 'platform-tools/adb.exe'
 $signer = Join-Path $sdk 'build-tools/36.0.0/apksigner.bat'
@@ -28,20 +29,24 @@ try {
     [IO.Directory]::CreateDirectory($root) | Out-Null
     # Re-sign only the old test artifact, so both versions use the persistent release identity.
     # Existing debug installations have a different identity and cannot update to this release key.
-    foreach ($apk in @(@($PreviousApk, 'previous.apk'), @('app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk', 'tests.apk'))) {
+    $artifacts = @(@($PreviousApk, 'previous.apk'), @('app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk', 'tests.apk'))
+    if ($PreviousTestsApk) { $artifacts += ,@($PreviousTestsApk, 'old-tests.apk') }
+    foreach ($apk in $artifacts) {
         & $signer sign --ks $key --ks-key-alias $alias --ks-pass env:AXES_UPGRADE_STORE_PASSWORD `
             --key-pass env:AXES_UPGRADE_KEY_PASSWORD --out (Join-Path $root $apk[1]) $apk[0]
         if ($LASTEXITCODE) { throw 'Cannot sign upgrade test artifact.' }
     }
     & $adb -s $Serial install -r (Join-Path $root 'previous.apk')
     if ($LASTEXITCODE) { throw 'Previous APK installation failed. Use an emulator without Axes installed.' }
-    & $adb -s $Serial install -r (Join-Path $root 'tests.apk')
+    & $adb -s $Serial install -r (Join-Path $root $(if ($PreviousTestsApk) { 'old-tests.apk' } else { 'tests.apk' }))
     if ($LASTEXITCODE) { throw 'Instrumentation installation failed.' }
     foreach ($phase in @('seed', 'verify')) {
         if ($phase -eq 'verify') {
             & $adb -s $Serial shell am force-stop org.weaveworld.axes
             & $adb -s $Serial install -r app/build/outputs/apk/release/app-release.apk
             if ($LASTEXITCODE) { throw 'APK update failed.' }
+            & $adb -s $Serial install -r (Join-Path $root 'tests.apk')
+            if ($LASTEXITCODE) { throw 'Updated instrumentation installation failed.' }
         }
         $result = & $adb -s $Serial shell am instrument -w -e class org.weaveworld.axes.UpgradeTest `
             -e upgradePhase $phase org.weaveworld.axes.test/androidx.test.runner.AndroidJUnitRunner

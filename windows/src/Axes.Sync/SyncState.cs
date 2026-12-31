@@ -8,7 +8,7 @@ public sealed record PendingChange(string Path, string Kind, string? Hash, strin
     int Attempts, string? Error, long? Modified = null);
 public sealed record SyncResult(int Uploaded, int Downloaded, int Deleted, int Conflicts, int Failed);
 
-public sealed class SyncState : IDisposable
+public sealed partial class SyncState : IDisposable
 {
     // Serialize commands on this connection while independent HTTP transfers run outside these locks.
     private readonly SqliteConnection connection;
@@ -58,6 +58,14 @@ public sealed class SyncState : IDisposable
                 CREATE TABLE IF NOT EXISTS remote_entries (
                     path TEXT PRIMARY KEY COLLATE PATH, directory INTEGER NOT NULL, etag TEXT,
                     length INTEGER, modified TEXT);
+                CREATE TABLE IF NOT EXISTS retry_state (path TEXT PRIMARY KEY COLLATE PATH,
+                    revision TEXT NOT NULL, next_attempt INTEGER);
+                CREATE TABLE IF NOT EXISTS deletion_review (path TEXT PRIMARY KEY COLLATE PATH,
+                    side TEXT NOT NULL, version TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS local_observations (path TEXT PRIMARY KEY COLLATE PATH,
+                    length INTEGER NOT NULL, ticks INTEGER NOT NULL, id TEXT, hash TEXT NOT NULL, checked_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS file_moves (source TEXT PRIMARY KEY COLLATE PATH,
+                    target TEXT NOT NULL, hash TEXT NOT NULL, etag TEXT NOT NULL, id TEXT, modified INTEGER);
                 """;
             if (!readOnly)
                 command.ExecuteNonQuery();
@@ -366,6 +374,13 @@ public sealed class SyncState : IDisposable
             command.ExecuteNonQuery();
             command.CommandText = "DELETE FROM pending WHERE path = $path;";
             command.ExecuteNonQuery();
+            command.CommandText = "DELETE FROM retry_state WHERE path = $path; DELETE FROM deletion_review WHERE path = $path;";
+            command.ExecuteNonQuery();
+            if (hash is null)
+            {
+                command.CommandText = "DELETE FROM local_observations WHERE path = $path;";
+                command.ExecuteNonQuery();
+            }
             transaction.Commit();
             PendingChanged?.Invoke(path, false);
         }

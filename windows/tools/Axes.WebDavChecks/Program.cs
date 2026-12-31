@@ -207,6 +207,18 @@ try
         throw new Exception("Nested binary round trip failed.");
     checks.Add("nested Unicode names and exact binary content");
 
+    File.WriteAllText(Path.Combine(local, "rename-source.txt"), "preserve through rename");
+    await engine.SyncOnceAsync();
+    File.Move(Path.Combine(local, "rename-source.txt"), Path.Combine(local, "rename-target.txt"));
+    engine.Dispose();
+    engine = new SyncEngine(local, remote);
+    result = await engine.SyncOnceAsync();
+    if (result.Failed != 0 || transport.Moves == 0 ||
+        await remote.StatAsync("rename-source.txt", default) is not null ||
+        await http.GetStringAsync(new Uri(endpoint, "rename-target.txt")) != "preserve through rename")
+        throw new Exception("A verified file rename did not recover after restart.");
+    checks.Add("conditional file rename survives restart");
+
     File.WriteAllText(Path.Combine(local, "welcome.txt"), "Axes live WebDAV test completed successfully.\r\n");
     await engine.SyncOnceAsync();
     var report = new
@@ -238,6 +250,7 @@ internal sealed class ListingCounterHandler(HttpMessageHandler inner) : Delegati
 {
     public int Reports { get; private set; }
     public int PropFinds { get; private set; }
+    public int Moves { get; private set; }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         var response = await base.SendAsync(request, token);
@@ -245,6 +258,8 @@ internal sealed class ListingCounterHandler(HttpMessageHandler inner) : Delegati
             Reports++;
         if (request.Method.Method == "PROPFIND")
             PropFinds++;
+        if (request.Method.Method == "MOVE")
+            Moves++;
         return response;
     }
 }

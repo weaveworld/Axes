@@ -9,6 +9,96 @@ import org.junit.Test
 import java.io.File
 
 class DavClientTest {
+    @Test fun cancellingOneWorkerLeavesOtherReadersOnTheSamePolicyRunning() {
+        val policy = TransferPolicy(minimumFreeBytes = 0)
+        val owner = Any()
+        val first = File.createTempFile("axes-cancel", ".part")
+        val second = File.createTempFile("axes-reader", ".part")
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
+                if (request.path!!.endsWith("worker.bin")) MockResponse().setBody("x".repeat(1000))
+                    .throttleBody(1, 100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                else MockResponse().setBody("other reader").setBodyDelay(1, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        try {
+            val worker = DavClient(server.url("/dav/").toString(), "", "", policy, owner)
+            val reader = DavClient(server.url("/dav/").toString(), "", "", policy, Any())
+            val cancelled = executor.submit<java.io.IOException?> {
+                try { worker.download("worker.bin", first, null); null } catch (e: java.io.IOException) { e }
+            }
+            assertNotNull(server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+            val continuing = executor.submit<DavDownload> { reader.download("reader.bin", second, null) }
+            assertNotNull(server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+            DavClient.cancelTransfers(policy, owner)
+            assertNotNull(cancelled.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            continuing.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("other reader", second.readText())
+        } finally {
+            DavClient.cancelTransfers(policy); executor.shutdownNow(); first.delete(); second.delete()
+        }
+    }
+
+    @Test fun resumedDownloadUsesTheRangeTotalEvenWhenListingLengthWasUnknown() {
+        val target = File.createTempFile("axes-resume", ".part")
+        val body = "a".repeat(100_000)
+        try {
+            server.enqueue(MockResponse().setBody(body).setHeader("ETag", "\"one\"")
+                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", resume = true) }
+            val offset = target.length()
+            server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", "\"one\"")
+                .setHeader("Content-Range", "bytes $offset-${body.length - 1}/${body.length}").setChunkedBody("bad", 3))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", resume = true) }
+            assertTrue(File(target.path + ".resume").exists())
+            assertEquals(offset, target.length())
+            server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", "\"one\"")
+                .setHeader("Content-Range", "bytes $offset-${body.length - 1}/${body.length}").setBody(body.substring(offset.toInt())))
+            client.download("large.bin", target, "\"one\"", resume = true)
+            assertEquals(body, target.readText())
+        } finally { target.delete(); File(target.path + ".resume").delete() }
+    }
+    @Test fun interruptedDownloadResumesWithTheSameVersionAfterClientRestart() {
+        val target = File.createTempFile("axes-resume", ".part")
+        val body = "a".repeat(200_000)
+        try {
+            server.enqueue(MockResponse().setBody(body).setHeader("ETag", "\"one\"")
+                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", body.length.toLong(), true) }
+            val offset = target.length()
+            assertTrue(offset in 1 until body.length.toLong())
+            client = DavClient(server.url("/dav/").toString(), "", "")
+            server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", "\"one\"")
+                .setHeader("Content-Range", "bytes $offset-${body.length - 1}/${body.length}").setBody(body.substring(offset.toInt())))
+            client.download("large.bin", target, "\"one\"", body.length.toLong(), true)
+            assertEquals(body, target.readText())
+            server.takeRequest()
+            assertEquals("bytes=$offset-", server.takeRequest().getHeader("Range"))
+            assertFalse(File(target.path + ".resume").exists())
+        } finally { target.delete(); File(target.path + ".resume").delete() }
+    }
+
+    @Test fun downloadRangeFallbackAndChangedVersionNeverAppendIncorrectBytes() {
+        val target = File.createTempFile("axes-resume", ".part")
+        val body = "a".repeat(100_000)
+        try {
+            server.enqueue(MockResponse().setBody(body).setHeader("ETag", "\"one\"")
+                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", body.length.toLong(), true) }
+            server.enqueue(MockResponse().setBody(body).setHeader("ETag", "\"one\""))
+            client.download("large.bin", target, "\"one\"", body.length.toLong(), true)
+            assertEquals(body, target.readText())
+            server.enqueue(MockResponse().setBody(body).setHeader("ETag", "\"one\"")
+                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", body.length.toLong(), true) }
+            val newer = "z".repeat(body.length)
+            server.enqueue(MockResponse().setBody(newer).setHeader("ETag", "\"two\""))
+            client.download("large.bin", target, "\"two\"", newer.length.toLong(), true)
+            repeat(3) { server.takeRequest() }
+            assertNull(server.takeRequest().getHeader("Range"))
+            assertEquals(newer, target.readText())
+        } finally { target.delete(); File(target.path + ".resume").delete() }
+    }
     private lateinit var server: MockWebServer
     private lateinit var client: DavClient
     @Before fun start() { server = MockWebServer(); server.start(); client = DavClient(server.url("/dav/").toString(), "", "") }

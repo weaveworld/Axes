@@ -7,11 +7,11 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <Product>Axes</Product>
-    <Version>1.4.20261231</Version>
-    <AssemblyVersion>1.4.0.0</AssemblyVersion>
-    <FileVersion>1.4.2026.1231</FileVersion>
+    <Version>1.5.20270101</Version>
+    <AssemblyVersion>1.5.0.0</AssemblyVersion>
+    <FileVersion>1.5.2027.101</FileVersion>
     <Authors>Axes contributors</Authors>
-    <Copyright>Copyright © 2026 Axes contributors</Copyright>
+    <Copyright>Copyright © 2027 Axes contributors</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
   </PropertyGroup>
 </Project>

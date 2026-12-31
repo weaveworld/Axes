@@ -8,7 +8,7 @@ namespace Axes.Windows;
 
 public sealed record SessionStatus(string Phase, DateTimeOffset? LastSync = null,
     SyncResult? Result = null, int Pending = 0, string? Error = null, FileTransfer? Transfer = null,
-    double UploadBytesPerSecond = 0);
+    double UploadBytesPerSecond = 0, DeletionCandidate[]? Deletions = null);
 
 public sealed class SyncSession : IAsyncDisposable
 {
@@ -19,6 +19,8 @@ public sealed class SyncSession : IAsyncDisposable
     private SessionStatus status = new("Starting");
     public ConnectionProfile Profile { get; }
     private WebDavClient? remote;
+    private DeletionCandidate[] deletionReview = [];
+    private readonly List<DeletionCandidate> approvals = [];
     private readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
     private long speedSampleAt = Stopwatch.GetTimestamp();
     private long speedSampleBytes;
@@ -44,7 +46,7 @@ public sealed class SyncSession : IAsyncDisposable
                 var phase = transfer?.Action ?? (current.Phase == "Up to date" && queued.Count > 0 ?
                     "Changes pending" : current.Phase);
                 return current with { Phase = phase, Pending = queued.Count, Transfer = transfer,
-                    UploadBytesPerSecond = uploadSpeed };
+                    UploadBytesPerSecond = uploadSpeed, Deletions = Volatile.Read(ref deletionReview) };
             }
         }
     }
@@ -143,8 +145,9 @@ public sealed class SyncSession : IAsyncDisposable
                         messages.TryDequeue(out _);
                 }, Cloud, transfers, profile.VerifyUploads);
                 engine.ProgressChanged += phase => status = status with { Phase = phase };
+                var initialPending = engine.State.ReadPending();
                 lock (wake)
-                    queued.UnionWith(engine.State.ReadPending().Keys);
+                    queued.UnionWith(initialPending.Keys);
                 engine.State.PendingChanged += (path, pending) =>
                 {
                     lock (wake)
@@ -180,8 +183,6 @@ public sealed class SyncSession : IAsyncDisposable
                 var nextPoll = Environment.TickCount64;
                 var interrupted = false;
                 var retryAt = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-                var failures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                engine.RetryRequested += path => { lock (failures) failures.Add(path); };
                 while (!cancellation.IsCancellationRequested)
                 {
                     HashSet<string>? paths = null;
@@ -245,9 +246,17 @@ public sealed class SyncSession : IAsyncDisposable
                     try
                     {
                         status = status with { Phase = "Checking for changes" };
-                        failures.Clear();
+                        DeletionCandidate[] reviewed;
+                        lock (wake)
+                        {
+                            reviewed = approvals.ToArray();
+                            approvals.Clear();
+                        }
+                        // Keep database work on the worker: state notifications acquire wake while holding the database lock.
+                        if (reviewed.Length > 0) engine.State.ApproveDeletions(reviewed);
                         var result = await engine.SyncOnceAsync(cancellation.Token, paths, polling?.Token ?? default,
-                            backgroundPoll: polling is not null, renames: moves, retryVerification: retryVerification);
+                            backgroundPoll: polling is not null, renames: moves, retryVerification: retryVerification,
+                            respectRetryDelay: true);
                         var pending = engine.State.ReadPending();
                         lock (wake)
                         {
@@ -261,16 +270,19 @@ public sealed class SyncSession : IAsyncDisposable
                             queued.UnionWith(changed);
                             queued.UnionWith(pending.Keys);
                         }
-                        foreach (var path in retryAt.Keys.Where(p => !pending.ContainsKey(p)).ToArray())
-                            retryAt.Remove(path);
-                        foreach (var path in failures)
-                            if (pending.TryGetValue(path, out var item) && item.Attempts is >= 1 and <= 3)
-                                retryAt[path] = Environment.TickCount64 + (1000L << item.Attempts);
+                        retryAt.Clear();
+                        var retryStates = engine.State.ReadRetries();
+                        foreach (var (path, retry) in retryStates)
+                            if (pending.ContainsKey(path) && retry.NextAttempt is { } next)
+                                retryAt[path] = Environment.TickCount64 + Math.Max(0, next - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                         var issue = pending.Values.FirstOrDefault(p => p.Error is not null);
+                        var review = engine.State.ReadDeletionReview();
+                        Volatile.Write(ref deletionReview, review);
                         status = new SessionStatus(pending.Count == 0 ? "Up to date" : "Needs attention",
-                            DateTimeOffset.Now, result, Error: issue is null ? null :
-                                $"{issue.Path} — {issue.Error}" + (retryAt.ContainsKey(issue.Path) ?
-                                    " Retrying automatically." : ""));
+                            DateTimeOffset.Now, result, Error: review.Length > 0 ?
+                                $"Review {review.Length} planned deletions before they continue." : issue is null ? null :
+                                $"{issue.Path} — {issue.Error}" + (retryStates.GetValueOrDefault(issue.Path)?.NextAttempt is { } at ?
+                                    $" Next attempt: {DateTimeOffset.FromUnixTimeMilliseconds(at).ToLocalTime():HH:mm:ss}." : ""));
                     }
                     catch (OperationCanceledException) when (polling?.IsCancellationRequested == true)
                     {
@@ -332,6 +344,13 @@ public sealed class SyncSession : IAsyncDisposable
             if (!cancellation.IsCancellationRequested && wake.CurrentCount == 0)
                 wake.Release();
         }
+    }
+
+    public void ApproveDeletions(DeletionCandidate[] reviewed)
+    {
+        lock (wake)
+            approvals.AddRange(reviewed);
+        RequestSync();
     }
 
     public async ValueTask DisposeAsync()
