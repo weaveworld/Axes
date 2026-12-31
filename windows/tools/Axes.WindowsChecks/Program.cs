@@ -145,10 +145,12 @@ try
         if (File.GetLastWriteTimeUtc(filename) != remoteDate.Value.UtcDateTime)
             throw new Exception("A pinned download lost the server's modification date.");
         File.SetLastWriteTimeUtc(filename, remoteDate.Value.UtcDateTime.AddDays(1));
-        if ((await engine.SyncOnceAsync()).Failed != 0 || File.GetLastWriteTimeUtc(filename) != remoteDate.Value.UtcDateTime ||
+        var dateEditResult = await engine.SyncOnceAsync();
+        if (dateEditResult.Failed != 0 || dateEditResult.Uploaded != 1 ||
+            File.GetLastWriteTimeUtc(filename) != remoteDate.Value.UtcDateTime.AddDays(1) ||
             !provider.Inspect(filename).IsInSync || !provider.Inspect(filename).IsPinned)
-            throw new Exception("Repairing an equal-content date lost the cloud identity or pin policy.");
-        checks.Add("pinned downloads preserve dates and equal-content repairs retain cloud state");
+            throw new Exception("A date-only upload lost its timestamp, cloud identity or pin policy.");
+        checks.Add("pinned downloads preserve dates and date-only uploads retain cloud state");
         Console.WriteLine("PASS: " + checks[^1]);
     }
 

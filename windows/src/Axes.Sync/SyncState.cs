@@ -3,15 +3,17 @@ using Microsoft.Data.Sqlite;
 
 namespace Axes.Sync;
 
-public sealed record SyncedFile(string Path, string Hash, string? ETag, string? FileId);
+public sealed record SyncedFile(string Path, string Hash, string? ETag, string? FileId, long? Modified = null);
 public sealed record PendingChange(string Path, string Kind, string? Hash, string? Payload,
-    int Attempts, string? Error);
+    int Attempts, string? Error, long? Modified = null);
 public sealed record SyncResult(int Uploaded, int Downloaded, int Deleted, int Conflicts, int Failed);
 
 public sealed class SyncState : IDisposable
 {
     // Serialize commands on this connection while independent HTTP transfers run outside these locks.
     private readonly SqliteConnection connection;
+    private readonly bool hasDates;
+    private readonly bool hasPendingDates;
 
     public static void CheckStorage(string directory)
     {
@@ -46,6 +48,7 @@ public sealed class SyncState : IDisposable
                 CREATE TABLE IF NOT EXISTS files (
                     path TEXT PRIMARY KEY COLLATE PATH, hash TEXT NOT NULL, etag TEXT);
                 CREATE TABLE IF NOT EXISTS file_ids (path TEXT PRIMARY KEY COLLATE PATH, id TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS file_dates (path TEXT PRIMARY KEY COLLATE PATH, modified INTEGER);
                 CREATE TABLE IF NOT EXISTS directories (path TEXT PRIMARY KEY COLLATE PATH);
                 CREATE TABLE IF NOT EXISTS pending (
                     path TEXT PRIMARY KEY COLLATE PATH, kind TEXT NOT NULL, hash TEXT, payload TEXT,
@@ -58,6 +61,28 @@ public sealed class SyncState : IDisposable
                 """;
             if (!readOnly)
                 command.ExecuteNonQuery();
+            command.CommandText = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'file_dates';";
+            hasDates = (long)command.ExecuteScalar()! != 0;
+            command.CommandText = "SELECT count(*) FROM pragma_table_info('pending') WHERE name = 'modified';";
+            hasPendingDates = (long)command.ExecuteScalar()! != 0;
+            if (!readOnly && !hasPendingDates)
+            {
+                // Additive migration leaves existing upload payloads and retry state untouched.
+                command.CommandText = "ALTER TABLE pending ADD COLUMN modified INTEGER;";
+                command.ExecuteNonQuery();
+                hasPendingDates = true;
+            }
+            if (!readOnly)
+            {
+                // A cached listing for the exact synchronized version can restore date history during upgrade.
+                command.CommandText = """
+                    INSERT OR IGNORE INTO file_dates (path, modified)
+                    SELECT f.path, CAST(strftime('%s', r.modified) AS INTEGER)
+                    FROM files f JOIN remote_entries r USING(path)
+                    WHERE f.etag = r.etag AND f.etag NOT LIKE 'W/%' AND strftime('%s', r.modified) IS NOT NULL;
+                    """;
+                command.ExecuteNonQuery();
+            }
             command.CommandText = "SELECT identity FROM metadata;";
             var storedIdentity = command.ExecuteScalar() as string;
             if (storedIdentity is not null && storedIdentity != identity)
@@ -223,12 +248,14 @@ public sealed class SyncState : IDisposable
         lock (connection)
         {
             using var command = connection.CreateCommand();
-            command.CommandText = "SELECT path, hash, etag, id FROM files LEFT JOIN file_ids USING(path);";
+            command.CommandText = "SELECT path, hash, etag, id, " + (hasDates ? "modified" : "NULL") +
+                " FROM files LEFT JOIN file_ids USING(path)" + (hasDates ? " LEFT JOIN file_dates USING(path);" : ";");
             using var reader = command.ExecuteReader();
             var files = new Dictionary<string, SyncedFile>(StringComparer.OrdinalIgnoreCase);
             while (reader.Read())
                 files.Add(reader.GetString(0), new SyncedFile(reader.GetString(0), reader.GetString(1),
-                    reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
+                    reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetInt64(4)));
             return files;
         }
     }
@@ -238,13 +265,15 @@ public sealed class SyncState : IDisposable
         lock (connection)
         {
             using var command = connection.CreateCommand();
-            command.CommandText = "SELECT path, kind, hash, payload, attempts, error FROM pending ORDER BY path;";
+            command.CommandText = "SELECT path, kind, hash, payload, attempts, error, " +
+                (hasPendingDates ? "modified" : "NULL") + " FROM pending ORDER BY path;";
             using var reader = command.ExecuteReader();
             var pending = new Dictionary<string, PendingChange>(StringComparer.OrdinalIgnoreCase);
             while (reader.Read())
                 pending.Add(reader.GetString(0), new PendingChange(reader.GetString(0), reader.GetString(1),
                     reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5)));
+                    reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.IsDBNull(6) ? null : reader.GetInt64(6)));
             var transfers = Path.Combine(Path.GetDirectoryName(connection.DataSource)!, "transfers");
             foreach (var change in pending.Values)
                 if (change.Payload is { } path)
@@ -262,25 +291,28 @@ public sealed class SyncState : IDisposable
 
     public event Action<string, bool>? PendingChanged;
 
-    public void Queue(string path, string kind, string? hash = null, string? payload = null)
+    public void Queue(string path, string kind, string? hash = null, string? payload = null, long? modified = null)
     {
         lock (connection)
         {
             using var command = connection.CreateCommand();
             command.CommandText = """
-            INSERT INTO pending (path, kind, hash, payload) VALUES ($path, $kind, $hash, $payload)
+            INSERT INTO pending (path, kind, hash, payload, modified) VALUES ($path, $kind, $hash, $payload, $modified)
             ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, hash = excluded.hash, payload = excluded.payload,
+                modified = excluded.modified,
                 attempts = CASE WHEN (pending.kind = excluded.kind OR
                     pending.kind IN ('Upload', 'Uploading') AND excluded.kind IN ('Upload', 'Uploading'))
-                    AND pending.hash IS excluded.hash
+                    AND pending.hash IS excluded.hash AND pending.modified IS excluded.modified
                     THEN pending.attempts ELSE 0 END,
                 error = CASE WHEN pending.kind = excluded.kind AND pending.hash IS excluded.hash
+                    AND pending.modified IS excluded.modified
                     THEN pending.error ELSE NULL END;
             """;
             command.Parameters.AddWithValue("$path", path);
             command.Parameters.AddWithValue("$kind", kind);
             command.Parameters.AddWithValue("$hash", (object?)hash ?? DBNull.Value);
             command.Parameters.AddWithValue("$payload", (object?)payload ?? DBNull.Value);
+            command.Parameters.AddWithValue("$modified", (object?)modified ?? DBNull.Value);
             command.ExecuteNonQuery();
             PendingChanged?.Invoke(path, true);
         }
@@ -302,7 +334,7 @@ public sealed class SyncState : IDisposable
         }
     }
 
-    public void Complete(string path, string? hash, string? etag, string? fileId = null)
+    public void Complete(string path, string? hash, string? etag, string? fileId = null, long? modified = null)
     {
         lock (connection)
         {
@@ -319,6 +351,13 @@ public sealed class SyncState : IDisposable
                 command.Parameters.AddWithValue("$hash", hash);
                 command.Parameters.AddWithValue("$etag", (object?)etag ?? DBNull.Value);
             }
+            command.ExecuteNonQuery();
+            command.CommandText = hash is null ? "DELETE FROM file_dates WHERE path = $path;" : """
+                INSERT INTO file_dates VALUES ($path, $modified)
+                ON CONFLICT(path) DO UPDATE SET modified = excluded.modified;
+                """;
+            if (hash is not null)
+                command.Parameters.AddWithValue("$modified", (object?)modified ?? DBNull.Value);
             command.ExecuteNonQuery();
             command.CommandText = fileId is null ? "DELETE FROM file_ids WHERE path = $path;" :
                 "INSERT OR REPLACE INTO file_ids VALUES ($path, $id);";

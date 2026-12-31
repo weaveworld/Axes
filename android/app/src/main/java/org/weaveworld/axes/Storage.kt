@@ -30,7 +30,8 @@ data class Connection(@PrimaryKey val id: String, val name: String, val url: Str
 data class Document(@PrimaryKey val id: String, val connectionId: String, val path: String, val directory: Boolean,
     val etag: String? = null, val size: Long = 0, val modified: Long = 0, val remote: Boolean = true,
     val cached: Boolean = false, val pinned: Boolean = false, val dirty: Boolean = false, val stale: Boolean = false,
-    val contentEtag: String? = null, val contentHash: String? = null, val accessed: Long = 0, val error: String? = null) {
+    val contentEtag: String? = null, val contentHash: String? = null, val accessed: Long = 0, val error: String? = null,
+    val localModified: Long? = null) {
     val name: String get() = path.substringAfterLast('/')
     val parent: String get() = path.substringBeforeLast('/', "")
 }
@@ -100,13 +101,17 @@ interface AxesDao {
     @Query("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 200)") fun trimEvents()
 }
 
-@Database(entities = [Connection::class, Document::class, CollectionState::class, Operation::class, Event::class], version = 2)
+@Database(entities = [Connection::class, Document::class, CollectionState::class, Operation::class, Event::class], version = 3)
 abstract class AxesDatabase : RoomDatabase() {
     abstract fun dao(): AxesDao
     companion object {
         // A nullable source keeps existing payload-only queue rows valid throughout the upgrade.
         val migration1To2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE operations ADD COLUMN source TEXT") }
+        }
+        val migration2To3 = object : Migration(2, 3) {
+            // Unknown date history is seeded after reconciliation; existing pending sources remain unchanged.
+            override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE documents ADD COLUMN localModified INTEGER") }
         }
     }
 }

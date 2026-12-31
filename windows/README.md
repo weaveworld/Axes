@@ -135,9 +135,11 @@ location when running an unpacked build. The installer provides a stable locatio
    Whole-file downloads reject partial responses and inconsistent lengths. A listing must succeed before its paths are reconciled.
    Upload snapshots retain the source file's modified date across retries and restarts. PUT sends it as a UTC
    `Last-Modified` header with second precision; preserving it remotely requires a server that accepts this upload hint.
-   Downloads retain the date returned with their bytes. Clean local copies with matching contents can have their
-   dates repaired to the server's date, including server-side touches, without uploading unchanged content.
-   Changed local content keeps its own date. Dates previously lost on the server cannot be reconstructed.
+   Downloads retain the date returned with their bytes. The local date is saved alongside the content baseline.
+   Changing that date, even to an earlier value with identical contents, queues a normal conditional upload.
+   Server-side date changes still apply locally when there is no local edit. Dates are compared at HTTP second precision.
+   Existing cached listings seed date history during upgrades when their ETag matches the synchronized version;
+   queued uploads and their source dates survive the migration. Dates previously lost on the server cannot be reconstructed.
    New or edited children restore missing parents. Folder creation runs parent first and removal runs child first.
    A Depth:0 PROPFIND discovers capabilities without enumerating folder members. Servers advertising
    `sync-collection` use an initial REPORT snapshot and then incremental reports per folder.
@@ -255,7 +257,7 @@ before sharing; the `windows/artifacts` directory is gitignored.
 1. WebDAV checks cover uploads/downloads, incremental reports and token persistence across restart when supported,
    edits on both sides, stale conditional writes, conflicts, deletions,
    offline restart, lost upload responses, nested Unicode names and exact binary content.
-   Optional date checks cover upload/download preservation and repairing identical local contents without an upload.
+   Optional date checks cover upload/download preservation and an earlier date-only upload across an offline restart.
    Reports are written to `windows/artifacts/webdav-checks/*.json`.
 2. Windows checks use the real Cloud Files driver and Windows Credential Manager. They verify metadata-only
    placeholders, repeated polling without hydration, file/folder policies, ordinary file opening, dirty-file protection,
@@ -283,7 +285,7 @@ Install Inno Setup 6.3 or newer alongside the .NET SDK, then run from the reposi
 ```
 
 The script restores locked dependencies, publishes a self-contained x64 application and compiles
-`windows/artifacts/installer/Axes-Setup-1.4.20261230-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
+`windows/artifacts/installer/Axes-Setup-1.4.20261231-x64.exe` plus its `.sha256` checksum. Generated output is gitignored.
 Pass `-Iscc <path-to-ISCC.exe>` if the compiler is outside its usual installation directories.
 `windows/Directory.Build.props` owns the version shared by application assemblies and setup.
 
@@ -299,20 +301,20 @@ For a custom `--settings` configuration, run `Axes.exe --uninstall --settings <f
 The `--shutdown` command exits the running instance; `--background` starts it in the tray without opening the window.
 
 The Release workflow can be run manually to produce downloadable build artifacts. Pushing a version tag matching
-the shared version (for example `@1.4.20261230`) builds/tests both ports and attaches the Windows installer, signed
+the shared version (for example `@1.4.20261231`) builds/tests both ports and attaches the Windows installer, signed
 Android APK and their checksums to a GitHub Release after both builds pass. Configure the Android signing secrets
 as described in `android/README.md`. The Windows installer is unsigned; Windows code signing requires a separately
 configured signing identity. To add missing assets to an existing release, run Release with `release_tag` set to
 its tag. Existing assets are kept.
 `Directory.Build.props` holds the release version. Windows binary version fields have smaller numeric components,
-so `AssemblyVersion` is `1.4.0.0` and `FileVersion` splits the date as `1.4.2026.1230`.
+so `AssemblyVersion` is `1.4.0.0` and `FileVersion` splits the date as `1.4.2026.1231`.
 The installer builder is [Inno Setup](https://jrsoftware.org/).
 
 Upgrades reuse the stable `AppId=Axes`, previous installation directory and startup preference. Setup stops Axes
 with `--shutdown`, replaces the program files and offers to launch the updated app. It does not run uninstall
 cleanup. Connections in `%LOCALAPPDATA%/Axes/settings.json`, Credential Manager entries, local files, Explorer
 registrations and `.axes-sync` queues stay in place. Future settings/database changes must migrate retained data
-instead of resetting it. The storage formats are unchanged by this installer update.
+instead of resetting it. Additive synchronization-state migrations retain the existing pending queue and payloads.
 
 `./windows/installer/test-upgrade.ps1` builds the older `@1.2.20261209` installer and CLI, creates a failed upload
 with that older engine, and upgrades to the current installer. It checks retained settings, credentials, startup

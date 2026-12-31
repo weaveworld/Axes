@@ -25,14 +25,23 @@ class UpgradeTest {
         val marker = File(app.filesDir, "upgrade-check.json")
         val server = MockWebServer()
         var uploaded: String? = null
+        var uploadedDate: Long? = null
+        val sourceDate = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 if (request.method == "PUT") {
+                    if (phase == "seed") return MockResponse().setResponseCode(503)
                     uploaded = request.body.readUtf8()
+                    request.getHeader("Last-Modified")?.let {
+                        uploadedDate = java.time.ZonedDateTime.parse(it, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                            .toInstant().toEpochMilli()
+                    }
                     return MockResponse().setResponseCode(201).setHeader("ETag", "\"uploaded\"")
                 }
                 if (request.method == "GET") return if (request.path == "/pending.txt")
-                    MockResponse().setHeader("ETag", "\"uploaded\"").setBody(uploaded.orEmpty()) else
+                    MockResponse().setHeader("ETag", "\"uploaded\"").setBody(uploaded.orEmpty()).apply {
+                        uploadedDate?.let { setHeader("Last-Modified", "Sat, 03 Feb 2001 04:05:06 GMT") }
+                    } else
                     MockResponse().setHeader("ETag", "\"cached\"").setBody("offline content")
                 if (request.method == "REPORT") return MockResponse().setResponseCode(405)
                 val paths = if (request.getHeader("Depth") == "0") listOf("/")
@@ -59,9 +68,13 @@ class UpgradeTest {
                 app.contentResolver.openInputStream(android.provider.DocumentsContract.buildDocumentUri(
                     "${app.packageName}.documents", cached.id))!!.use { assertEquals("offline content", it.bufferedReader().readText()) }
                 repo.pin(cached.id, true)
-                val source = File(app.cacheDir, "upgrade-source").apply { writeText("unsent edit") }
+                val source = File(app.cacheDir, "upgrade-source").apply { writeText("unsent edit"); setLastModified(sourceDate) }
                 val pending = repo.importFile(cid, "", "pending.txt", source)
                 source.delete()
+                // Freeze a failed transfer before replacing the APK, preserving an actual retry snapshot and its date.
+                repo.pause(cid)
+                assertFalse(repo.sync())
+                repo.pause(cid)
                 val operation = repo.dao.operations(cid).single()
                 repo.dao.put(CollectionState(cid, "", "upgrade-token"))
                 marker.writeText(JSONObject().put("connection", cid).put("url", server.url("/").toString())
@@ -93,6 +106,7 @@ class UpgradeTest {
                 assertEquals(saved.getString("operation"), operation.id)
                 assertEquals(saved.getString("payload"), operation.payload)
                 assertEquals("unsent edit", File(app.filesDir, "pending/${operation.payload}").readText())
+                assertEquals(sourceDate, File(app.filesDir, "pending/${operation.payload}").lastModified())
                 // The old fixture stopped before APK replacement. Move only the verified test connection
                 // to the new fixture's port after asserting the original URL and all retained data above.
                 server.start()
@@ -100,6 +114,8 @@ class UpgradeTest {
                 repo.pause(cid)
                 assertTrue(repo.sync())
                 assertEquals("unsent edit", uploaded)
+                assertEquals(sourceDate, uploadedDate)
+                assertEquals(sourceDate, repo.cachedFile(pending.id).modified())
                 assertTrue(repo.dao.operations(cid).isEmpty())
                 assertFalse(repo.dao.document(pending.id)!!.dirty)
                 marker.delete()

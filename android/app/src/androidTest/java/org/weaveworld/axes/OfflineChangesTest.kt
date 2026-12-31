@@ -283,7 +283,7 @@ class OfflineChangesTest {
         assertNull(database.dao().documentAt(connectionId, "not-scanned.txt"))
     }
 
-    @Test fun sharedDownloadsPreserveAndRepairDatesWithoutUploadingCleanContents() = runBlocking(Dispatchers.IO) {
+    @Test fun sharedDateOnlyChangesUploadAndRemoteDateChangesApply() = runBlocking(Dispatchers.IO) {
         val date = Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
         files["remote.txt"] = "remote bytes" to "\"version\""
         modified["remote.txt"] = date
@@ -295,15 +295,53 @@ class OfflineChangesTest {
         assertEquals(date, database.dao().document(document.id)!!.modified)
         if (cached.canSetModified) {
             assertEquals(date, cached.modified())
-            assertTrue(cached.repairModified(date + 86_400_000, sha256(cached)))
+            assertTrue(cached.repairModified(date - 86_400_000, sha256(cached)))
         }
         assertTrue(repository.sync(connectionId))
-        if (cached.canSetModified) assertEquals(date, cached.modified())
+        if (cached.canSetModified) {
+            assertEquals(date - 86_400_000, cached.modified())
+            assertEquals(date - 86_400_000, modified["remote.txt"])
+        }
+        requests.clear()
         modified["remote.txt"] = date + 2_000 // A server-side touch can retain the same ETag and bytes.
         assertTrue(repository.sync(connectionId))
         assertEquals(date + 2_000, database.dao().document(document.id)!!.modified)
         if (cached.canSetModified) assertEquals(date + 2_000, cached.modified())
         assertEquals("remote bytes", cached.readText())
+        assertTrue(requests.none { it.startsWith("PUT ") })
+    }
+
+    @Test fun sharedEarlierDateOnlyUploadSurvivesRestart() = runBlocking(Dispatchers.IO) {
+        val original = Instant.parse("2024-01-02T03:04:05Z").toEpochMilli()
+        val earlier = Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        files["dated.txt"] = "same bytes" to "\"base\""
+        modified["dated.txt"] = original
+        repository.refresh(connectionId, "")
+        val document = database.dao().documentAt(connectionId, "dated.txt")!!
+        repository.pin(document.id, true)
+        assertTrue(repository.sync())
+        val cached = repository.cachedFile(document.id)
+        org.junit.Assume.assumeTrue(cached.canSetModified)
+        database.dao().put(database.dao().document(document.id)!!.copy(localModified = null))
+        val stateFile = File(context.filesDir, "offline.json")
+        val legacyState = JSONObject(stateFile.readText())
+        legacyState.getJSONObject("files").getJSONObject(document.id).remove("modified")
+        stateFile.writeText(legacyState.toString())
+        repository = Repository(context, database, CredentialVault(context))
+        assertTrue(cached.repairModified(earlier, sha256(cached)))
+        rejectWrites = true
+        assertFalse(repository.sync(connectionId))
+        val operation = database.dao().documentOperations(document.id).single()
+        assertEquals(earlier, File(context.filesDir, "pending/${operation.payload}").lastModified())
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals(operation, database.dao().documentOperations(document.id).single())
+        rejectWrites = false
+        assertTrue(repository.sync(connectionId))
+        assertEquals(earlier, modified["dated.txt"])
+        assertEquals("same bytes", cached.readText())
+        assertTrue(database.dao().documentOperations(document.id).isEmpty())
+        requests.clear()
+        assertTrue(repository.sync(connectionId))
         assertTrue(requests.none { it.startsWith("PUT ") })
     }
 
