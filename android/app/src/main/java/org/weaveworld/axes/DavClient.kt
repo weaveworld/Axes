@@ -5,7 +5,6 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -42,7 +41,8 @@ class DavClient(url: String, private val username: String, private val password:
         if (directory && path.isNotEmpty()) addPathSegment("")
     }.build()
 
-    private fun request(path: String, directory: Boolean = false): Request.Builder = Request.Builder().url(url(path, directory)).apply {
+    private fun request(path: String, directory: Boolean = false): Request.Builder = Request.Builder().url(url(path, directory))
+        .tag(TransferPolicy::class.java, transfers).apply {
         if (username.isNotEmpty() || password.isNotEmpty()) header("Authorization", Credentials.basic(username, password))
     }
 
@@ -110,16 +110,39 @@ class DavClient(url: String, private val username: String, private val password:
         }
     }
 
-    fun download(path: String, target: File, etag: String? = null, size: Long = -1): DavDownload {
-        val download = request(path)
-        if (etag != null && !etag.startsWith("W/")) download.header("If-Match", etag)
-        http.newCall(download.get().build()).execute().use {
-            if (it.code != 200 || it.header("Content-Range") != null) throw DavException(it.code, "Download failed")
+    fun download(path: String, target: File, etag: String? = null, size: Long = -1, resume: Boolean = false): DavDownload {
+        val journal = File(target.path + ".resume")
+        val identity = listOf(root.toString(), username, path, etag.orEmpty(), size.toString()).joinToString("") { "${it.length}:$it" }
+        val strong = etag != null && !etag.startsWith("W/")
+        var offset = if (resume && strong && target.exists() && journal.exists() && journal.readText() == identity)
+            target.length().takeIf { size < 0 || it < size } ?: 0 else 0
+        if (resume) {
+            if (offset == 0L) check(!target.exists() || target.delete()) { "Cannot replace partial download" }
+            journal.writeText(identity)
+        }
+        val download = request(path).header("Accept-Encoding", "identity")
+        if (strong) download.header("If-Match", etag!!)
+        if (offset > 0) download.header("Range", "bytes=$offset-")
+        val call = http.newCall(download.get().build())
+        transfers.calls.add(call)
+        try { call.execute().use {
             val tag = it.header("ETag")
+            if (it.code == 200 && it.header("Content-Range") == null) offset = 0
+            else {
+                val range = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(it.header("Content-Range").orEmpty())
+                val from = range?.groupValues?.get(1)?.toLongOrNull()
+                val to = range?.groupValues?.get(2)?.toLongOrNull()
+                val total = range?.groupValues?.get(3)?.toLongOrNull()
+                if (offset <= 0 || it.code != 206 || tag != etag || from != offset || total == null || to != total - 1 ||
+                    size >= 0 && total != size || it.body!!.contentLength().let { count -> count >= 0 && count != total - offset })
+                    throw DavException(it.code, "Cannot validate resumed download")
+            }
+            if (it.header("Content-Encoding")?.equals("identity", true) == false)
+                throw IOException("A byte-range download requires an unencoded representation")
             val bytes = transfers.reserveDisk(target, it.body!!.contentLength().takeIf { n -> n >= 0 } ?: size.coerceAtLeast(0)).use { _ ->
-                it.body!!.byteStream().use { input -> target.outputStream().use { output ->
+                it.body!!.byteStream().use { input -> java.io.FileOutputStream(target, offset > 0).use { output ->
                     val buffer = ByteArray(64 * 1024)
-                    var total = 0L
+                    var total = offset
                     var nextCheck = 0L
                     while (true) {
                         val count = input.read(buffer)
@@ -129,26 +152,46 @@ class DavClient(url: String, private val username: String, private val password:
                             nextCheck = total + (16L shl 20)
                         }
                         output.write(buffer, 0, count); total += count
+                        transfers.progress.value = TransferProgress(path, total, size)
                     }
+                    output.fd.sync()
                     total
                 } }
             }
             if (size >= 0 && (tag == null || tag == etag) && bytes != size)
                 throw IOException("Download length differs from the DAV listing for $path")
+            if (resume) check(!journal.exists() || journal.delete()) { "Cannot retire download checkpoint" }
             val modified = it.header("Last-Modified")?.let { date -> runCatching {
                 ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
             }.getOrNull() } ?: 0
             if (modified > 0) check(target.setLastModified(modified)) { "Cannot preserve download date" }
             return DavDownload(tag, modified)
-        }
+        } } finally { transfers.calls.remove(call) }
     }
 
     fun upload(path: String, source: File, etag: String?): DavUpload {
         require(etag == null || (!etag.startsWith("W/") && etag.startsWith('"'))) { "Server must supply a strong ETag to replace a file" }
-        http.newCall(request(path).header(if (etag == null) "If-None-Match" else "If-Match", etag ?: "*")
+        val call = http.newCall(request(path).header(if (etag == null) "If-None-Match" else "If-Match", etag ?: "*")
             .header("Want-Repr-Digest", "sha-256=10").header("Accept-Encoding", "identity")
             .header("Last-Modified", HTTP_DATE.format(Instant.ofEpochMilli(source.lastModified())))
-            .put(source.asRequestBody()).build()).execute().use {
+            .put(object : okhttp3.RequestBody() {
+                override fun contentType(): okhttp3.MediaType? = null
+                override fun contentLength() = source.length()
+                override fun writeTo(sink: okio.BufferedSink) {
+                    source.inputStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var sent = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            sink.write(buffer, 0, count); sent += count
+                            transfers.progress.value = TransferProgress(path, sent, source.length())
+                        }
+                    }
+                }
+            }).build())
+        transfers.calls.add(call)
+        try { call.execute().use {
             if (it.code !in listOf(200, 201, 204)) throw DavException(it.code, "Upload not confirmed")
             // Require matching Content-Location and identity encoding; a receipt's digest cannot verify stored bytes.
             val checksum = if (it.header("Content-Location")?.let(url(path)::resolve) == url(path) &&
@@ -160,7 +203,7 @@ class DavClient(url: String, private val username: String, private val password:
                 ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
             }.getOrNull() } ?: 0
             return DavUpload(it.header("ETag"), modified, checksum)
-        }
+        } } finally { transfers.calls.remove(call) }
     }
 
     fun mkdir(path: String) {
@@ -264,6 +307,12 @@ class DavClient(url: String, private val username: String, private val password:
     }
 
     companion object {
+        fun cancelTransfers(policy: TransferPolicy) {
+            // Closing active sockets makes worker cancellation prompt; queued sources stay on disk.
+            // Synchronous calls leave the dispatcher after headers, so retain body readers until their response closes.
+            (policy.calls + http.dispatcher.runningCalls().filter { it.request().tag(TransferPolicy::class.java) === policy })
+                .forEach { it.cancel() }
+        }
         private val HTTP_DATE = DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
         private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .connectTimeout(15, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).callTimeout(5, TimeUnit.MINUTES).build()

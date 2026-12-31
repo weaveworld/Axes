@@ -50,6 +50,25 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         check(transferSettings.edit().putBoolean("verify.$id", enabled).commit()) { "Cannot save transfer settings" }
     }
 
+    val unmeteredOnly get() = transferSettings.getBoolean("unmeteredOnly", false)
+    val chargingOnly get() = transferSettings.getBoolean("chargingOnly", false)
+    fun configureNetwork(unmetered: Boolean, charging: Boolean) {
+        check(transferSettings.edit().putBoolean("unmeteredOnly", unmetered).putBoolean("chargingOnly", charging).commit()) {
+            "Cannot save background synchronization preferences"
+        }
+        schedulePeriodicSync(context)
+    }
+
+    suspend fun approveDeletions(reviewed: List<Operation>) = withContext(Dispatchers.IO) {
+        gate.withLock { db.runInTransaction {
+            reviewed.forEach { old -> dao.operation(old.id)?.let { current ->
+                if (current.kind == "DELETE" && current.path == old.path && current.baseEtag == old.baseEtag)
+                    dao.put(current.copy(reviewRequired = false, deletionApproved = true, error = null))
+            } }
+        } }
+        requestSync(context, manual = true)
+    }
+
     suspend fun configureTransfers(maximum: Int, reserve: Long, snapshots: Long) = withContext(Dispatchers.IO) {
         syncGate.withLock { gate.withLock {
             require(maximum in 1..16 && reserve >= 0 && snapshots >= 0) { "Choose positive transfer limits" }
@@ -349,7 +368,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         busy.value = "Downloading ${document.name}"
         try {
             val downloaded = DavClient(connection.url, connection.username, vault.password(connection.id), transfers)
-                .download(document.path, temporary, document.etag, document.size)
+                .download(document.path, temporary, document.etag, document.size, resume = true)
             val tag = downloaded.etag
             val modified = downloaded.modified.takeIf { it > 0 } ?: document.modified.takeIf {
                 tag != null && tag == document.etag && !tag.startsWith("W/")
@@ -367,7 +386,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 return file
             }
             throw e
-        } finally { temporary.delete(); busy.value = previousBusy }
+        } finally { busy.value = previousBusy }
         return file
     }
 
@@ -593,7 +612,8 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         }
     }
 
-    suspend fun sync(offlineConnectionId: String? = null, retryPending: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+    suspend fun sync(offlineConnectionId: String? = null, retryPending: Boolean = false,
+        background: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         syncGate.withLock {
             if (retryPending) storageError.value = null
             if (storageError.value != null) return@withLock false
@@ -645,6 +665,12 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                         val queued = dao.operations(connection.id).sortedWith(compareBy<Operation> {
                             when (it.kind) { "MKCOL" -> 0; "UPLOAD", "UPLOAD_VERIFY" -> 1; else -> 2 }
                         }.thenBy { it.kind.startsWith("UPLOAD") && it.payload == null })
+                        val deletions = queued.filter { it.kind == "DELETE" }
+                        val tracked = dao.documents(connection.id).count { it.remote && !it.directory }
+                        if (deletions.size >= 100 || deletions.size >= 20 && deletions.size >= tracked)
+                            gate.withLock { deletions.filterNot(Operation::deletionApproved).forEach { old ->
+                                dao.operation(old.id)?.let { dao.put(it.copy(reviewRequired = true)) }
+                            } }
                         val queuedIds = queued.mapTo(hashSetOf(), Operation::id)
                         // Keep metadata operations as barriers; upload only independent files concurrently.
                         var index = 0
@@ -667,6 +693,18 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                                 ?.also { transferring.add(it.documentId) }
                                         } ?: return@withPermit
                                         try {
+                                            if (operation.reviewRequired && !operation.deletionApproved) {
+                                                successful = false
+                                                return@withPermit
+                                            }
+                                            val document = dao.document(operation.documentId) ?: return@withPermit
+                                            val revision = "${operation.kind}\n${operation.baseEtag}\n${operation.baseHash}\n" +
+                                                "${document.contentHash}\n${document.modified}\n${document.etag}\n${operation.destination}"
+                                            if (background && !retryPending && operation.failedRevision == revision &&
+                                                (operation.nextAttempt == null || operation.nextAttempt > System.currentTimeMillis())) {
+                                                successful = false
+                                                return@withPermit
+                                            }
                                             if (!successful && operation.kind in listOf("DELETE", "MOVE"))
                                                 throw IOException("Waiting for pending file transfers before removing the old location")
                                             execute(client, operation)
@@ -674,7 +712,18 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                             if (e is kotlinx.coroutines.CancellationException || TransferPolicy.isDiskFull(e)) throw e
                                             successful = false
                                             gate.withLock {
-                                                dao.operation(operation.id)?.let { dao.put(it.copy(error = e.message ?: "Transfer failed")) }
+                                                dao.operation(operation.id)?.let { current ->
+                                                    val document = dao.document(current.documentId)
+                                                    val revision = "${current.kind}\n${current.baseEtag}\n${current.baseHash}\n" +
+                                                        "${document?.contentHash}\n${document?.modified}\n${document?.etag}\n${current.destination}"
+                                                    val temporary = e !is SecurityException &&
+                                                        (e !is DavException || e.status in listOf(404, 408, 412, 423, 429) || e.status >= 500)
+                                                    val next = if (temporary) System.currentTimeMillis() +
+                                                        minOf(300_000L, 1000L shl minOf(current.attempts + 1, 8)) +
+                                                        kotlin.random.Random.nextLong(500) else null
+                                                    dao.put(current.copy(error = e.message ?: "Transfer failed", attempts = current.attempts + 1,
+                                                        nextAttempt = next, failedRevision = revision))
+                                                }
                                                 dao.document(operation.documentId)?.let { dao.put(it.copy(error = e.message)) }
                                                 dao.put(Event(connectionId = connection.id, message = "${operation.path}: ${e.message}", error = true))
                                             }

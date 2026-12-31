@@ -4,6 +4,7 @@ import android.database.sqlite.SQLiteFullException
 import android.system.ErrnoException
 import android.system.OsConstants
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -14,6 +15,8 @@ class TransferPolicy(val maximumTransfers: Int = 3, val minimumFreeBytes: Long =
     val maximumSnapshotBytes: Long = 16L shl 30) {
     // Acquire the transfer permit before the repository mutex; the reverse order can block transfer completion.
     val slots = Semaphore(maximumTransfers)
+    val progress = MutableStateFlow<TransferProgress?>(null)
+    val calls: MutableSet<okhttp3.Call> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     // A single reservation total conservatively covers writes to both private and shared storage.
     private var reserved = 0L
     private val snapshots = mutableMapOf<File, Long>()
@@ -63,3 +66,5 @@ class TransferPolicy(val maximumTransfers: Int = 3, val minimumFreeBytes: Long =
         }
     }
 }
+
+data class TransferProgress(val path: String, val bytes: Long, val total: Long)

@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
@@ -43,7 +44,10 @@ data class CollectionState(val connectionId: String, val path: String, val token
 data class Operation(@PrimaryKey val id: String, val documentId: String, val connectionId: String,
     val kind: String, val path: String, val payload: String? = null, val baseEtag: String? = null,
     val baseHash: String? = null, val destination: String? = null, val error: String? = null,
-    val created: Long = System.currentTimeMillis(), val source: String? = null)
+    val created: Long = System.currentTimeMillis(), val source: String? = null,
+    @ColumnInfo(defaultValue = "0") val attempts: Int = 0, val nextAttempt: Long? = null,
+    val failedRevision: String? = null, @ColumnInfo(defaultValue = "0") val reviewRequired: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val deletionApproved: Boolean = false)
 
 @Entity(tableName = "events")
 data class Event(@PrimaryKey(autoGenerate = true) val id: Long = 0, val time: Long = System.currentTimeMillis(),
@@ -101,7 +105,7 @@ interface AxesDao {
     @Query("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 200)") fun trimEvents()
 }
 
-@Database(entities = [Connection::class, Document::class, CollectionState::class, Operation::class, Event::class], version = 3)
+@Database(entities = [Connection::class, Document::class, CollectionState::class, Operation::class, Event::class], version = 4)
 abstract class AxesDatabase : RoomDatabase() {
     abstract fun dao(): AxesDao
     companion object {
@@ -112,6 +116,16 @@ abstract class AxesDatabase : RoomDatabase() {
         val migration2To3 = object : Migration(2, 3) {
             // Unknown date history is seeded after reconciliation; existing pending sources remain unchanged.
             override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE documents ADD COLUMN localModified INTEGER") }
+        }
+        val migration3To4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Queue rows, sources and snapshots keep their identities throughout this additive migration.
+                db.execSQL("ALTER TABLE operations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE operations ADD COLUMN nextAttempt INTEGER")
+                db.execSQL("ALTER TABLE operations ADD COLUMN failedRevision TEXT")
+                db.execSQL("ALTER TABLE operations ADD COLUMN reviewRequired INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE operations ADD COLUMN deletionApproved INTEGER NOT NULL DEFAULT 0")
+            }
         }
     }
 }

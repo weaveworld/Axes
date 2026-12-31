@@ -101,9 +101,16 @@ class MainActivity : ComponentActivity() {
         var offlineFolder by remember { mutableStateOf(false) }
         var dateAccessDialog by remember { mutableStateOf(false) }
         var transferSettings by remember { mutableStateOf(false) }
+        var deletionReview by remember { mutableStateOf<List<Operation>?>(null) }
         var sharedDateAccess by remember { mutableStateOf(CachedContent.hasSharedDateAccess(this@MainActivity)) }
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
+        val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        val startSync: (String?) -> Unit = { offlineId ->
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            requestSync(this@MainActivity, manual = true, offlineConnectionId = offlineId)
+        }
         val connection = connections.firstOrNull { it.id == connectionId }
         val run: (suspend () -> Unit) -> Unit = { action -> scope.launch {
             try { action() } catch (e: Exception) {
@@ -212,7 +219,7 @@ class MainActivity : ComponentActivity() {
                                 }) }
                             }
                         }
-                        IconButton(onClick = { run { repository.sync(retryPending = true) } }, enabled = busy == null) { Icon(Icons.Outlined.Sync, "Sync now") }
+                        IconButton(onClick = { startSync(null) }, enabled = busy == null) { Icon(Icons.Outlined.Sync, "Sync now") }
                         Box {
                             IconButton(onClick = { connectionMenu = true }) { Icon(Icons.Outlined.MoreVert, "Connection settings") }
                             DropdownMenu(expanded = connectionMenu, onDismissRequest = { connectionMenu = false }) {
@@ -228,6 +235,14 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     val pending = operations.count { it.connectionId == connectionId }
+                    operations.mapNotNull(Operation::nextAttempt).minOrNull()?.let { at ->
+                        Text("Next retry: ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at))}",
+                            Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (operations.any { it.reviewRequired && !it.deletionApproved })
+                        TextButton(onClick = { deletionReview = operations.filter { it.reviewRequired && !it.deletionApproved } }) {
+                            Text("Review planned deletions")
+                        }
                     storageError?.let {
                         Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall)
@@ -281,13 +296,7 @@ class MainActivity : ComponentActivity() {
                     if (tab == 1) FilledTonalButton(onClick = {
                         if (repository.offline.root == null) offlineFolder = true
                         else {
-                            val id = connectionId
-                            run {
-                                val successful = repository.sync(id, retryPending = true)
-                                val pending = withContext(Dispatchers.IO) { repository.dao.operations(id).isNotEmpty() }
-                                snackbar.showSnackbar(if (!successful) "Some changes could not synchronize. Check Activity."
-                                    else if (pending) "Offline changes queued for synchronization" else "Offline changes synchronized")
-                            }
+                            startSync(connectionId)
                         }
                     }, enabled = busy == null && connection?.paused == false,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -420,10 +429,21 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(24.dp))
             }
         } }
+        deletionReview?.let { review -> AlertDialog(onDismissRequest = { deletionReview = null },
+            title = { Text("Review planned deletions") }, text = {
+                Text("Delete ${review.size} server files?\n\n" + review.take(12).joinToString("\n") { it.path } +
+                    if (review.size > 12) "\n… and ${review.size - 12} more" else "")
+            }, confirmButton = { TextButton(onClick = { run {
+                repository.approveDeletions(review); deletionReview = null
+            } }) { Text("Delete reviewed files") } }, dismissButton = {
+                TextButton(onClick = { deletionReview = null }) { Text("Keep waiting") }
+            }) }
         if (transferSettings) TransferSettingsDialog(repository.transfers, repository.verifyUploads(connectionId),
-            onDismiss = { transferSettings = false }) { maximum, reserve, snapshots, verify -> run {
+            repository.unmeteredOnly, repository.chargingOnly,
+            onDismiss = { transferSettings = false }) { maximum, reserve, snapshots, verify, unmetered, charging -> run {
                 repository.configureTransfers(maximum, reserve, snapshots)
                 repository.setUploadVerification(connectionId, verify)
+                repository.configureNetwork(unmetered, charging)
                 transferSettings = false
             } }
         if (dateAccessDialog) AlertDialog(onDismissRequest = { dateAccessDialog = false },
@@ -491,11 +511,14 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable private fun TransferSettingsDialog(policy: TransferPolicy, initialVerification: Boolean,
-    onDismiss: () -> Unit, onSave: (Int, Long, Long, Boolean) -> Unit) {
+    initialUnmetered: Boolean, initialCharging: Boolean,
+    onDismiss: () -> Unit, onSave: (Int, Long, Long, Boolean, Boolean, Boolean) -> Unit) {
     var maximum by remember { mutableStateOf(policy.maximumTransfers.toString()) }
     var reserve by remember { mutableStateOf((policy.minimumFreeBytes / 1048576).toString()) }
     var snapshots by remember { mutableStateOf((policy.maximumSnapshotBytes / 1048576).toString()) }
     var verify by remember { mutableStateOf(initialVerification) }
+    var unmetered by remember { mutableStateOf(initialUnmetered) }
+    var charging by remember { mutableStateOf(initialCharging) }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Transfer settings") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Transfer and space limits apply to all connections.")
@@ -506,10 +529,17 @@ class MainActivity : ComponentActivity() {
                 Checkbox(verify, { verify = it })
                 Text("Verify this connection's uploaded contents using a server checksum or download")
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(unmetered, { unmetered = it }); Text("Background sync on unmetered networks only")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(charging, { charging = it }); Text("Background sync while charging only")
+            }
+            Text("Sync now runs immediately when connected.")
         }
     }, confirmButton = { TextButton(onClick = {
         onSave(maximum.toInt(), Math.multiplyExact(reserve.toLong(), 1048576),
-            Math.multiplyExact(snapshots.toLong(), 1048576), verify)
+            Math.multiplyExact(snapshots.toLong(), 1048576), verify, unmetered, charging)
     }, enabled = maximum.toIntOrNull() in 1..16 && (reserve.toLongOrNull() ?: -1) in 0..(Long.MAX_VALUE / 1048576) &&
         (snapshots.toLongOrNull() ?: -1) in 0..(Long.MAX_VALUE / 1048576)) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })

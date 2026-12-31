@@ -29,6 +29,51 @@ import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class RepositoryTest {
+    @Test fun retryStateAndSnapshotSurviveRestartAndManualRetry() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "retry-source").apply { writeText("pending bytes") }
+        repository.importFile(connectionId, "", "retry.txt", source)
+        rejectUploads = true
+        assertFalse(repository.sync())
+        val operation = database.dao().operations(connectionId).single()
+        assertTrue(operation.nextAttempt!! > System.currentTimeMillis())
+        val payload = File(context.filesDir, "pending/${operation.payload}")
+        assertEquals("pending bytes", payload.readText())
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals(operation, database.dao().operations(connectionId).single())
+        rejectUploads = false
+        synchronized(requests) { requests.clear() }
+        repository.sync(background = true)
+        assertFalse(requests.contains("PUT retry.txt"))
+        assertTrue(payload.exists())
+        assertTrue(repository.sync(retryPending = true, background = true))
+        assertEquals("pending bytes", files["retry.txt"]!!.first)
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun largeExplicitDeletionBatchNeedsReviewAcrossRestart() = runBlocking(Dispatchers.IO) {
+        repeat(20) { files["delete-$it.txt"] = "keep" to "\"version-$it\"" }
+        repository.refresh(connectionId, "")
+        database.dao().documents(connectionId).forEach { document ->
+            database.dao().put(Operation(UUID.randomUUID().toString(), document.id, connectionId, "DELETE", document.path,
+                baseEtag = document.etag))
+        }
+        assertFalse(repository.sync())
+        assertEquals(20, files.size)
+        val review = database.dao().operations(connectionId)
+        assertTrue(review.all { it.reviewRequired && !it.deletionApproved })
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals(review, database.dao().operations(connectionId))
+        assertFalse(repository.sync())
+        repository.approveDeletions(review)
+        assertTrue(repository.sync())
+        assertTrue(files.isEmpty())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
     private lateinit var context: Context
     private lateinit var database: AxesDatabase
     private lateinit var repository: Repository
