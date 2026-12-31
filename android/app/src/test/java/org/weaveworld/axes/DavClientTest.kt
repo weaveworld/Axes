@@ -9,6 +9,25 @@ import org.junit.Test
 import java.io.File
 
 class DavClientTest {
+    @Test fun resumedDownloadUsesTheRangeTotalEvenWhenListingLengthWasUnknown() {
+        val target = File.createTempFile("axes-resume", ".part")
+        val body = "a".repeat(100_000)
+        try {
+            server.enqueue(MockResponse().setBody(body).setHeader("ETag", "\"one\"")
+                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", resume = true) }
+            val offset = target.length()
+            server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", "\"one\"")
+                .setHeader("Content-Range", "bytes $offset-${body.length - 1}/${body.length}").setChunkedBody("bad", 3))
+            assertThrows(java.io.IOException::class.java) { client.download("large.bin", target, "\"one\"", resume = true) }
+            assertTrue(File(target.path + ".resume").exists())
+            assertEquals(offset, target.length())
+            server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", "\"one\"")
+                .setHeader("Content-Range", "bytes $offset-${body.length - 1}/${body.length}").setBody(body.substring(offset.toInt())))
+            client.download("large.bin", target, "\"one\"", resume = true)
+            assertEquals(body, target.readText())
+        } finally { target.delete(); File(target.path + ".resume").delete() }
+    }
     @Test fun interruptedDownloadResumesWithTheSameVersionAfterClientRestart() {
         val target = File.createTempFile("axes-resume", ".part")
         val body = "a".repeat(200_000)

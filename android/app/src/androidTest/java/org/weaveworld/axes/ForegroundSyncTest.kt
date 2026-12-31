@@ -23,6 +23,48 @@ import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class ForegroundSyncTest {
+    @Test fun stoppingWhileReadingFolderMetadataClosesTheResponseBody() = runBlocking(Dispatchers.IO) {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
+        val repository = app.repository
+        val work = WorkManager.getInstance(app)
+        work.cancelUniqueWork("requested-sync").result.get()
+        app.startActivity(Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val server = MockWebServer()
+        val slow = java.util.concurrent.atomic.AtomicBoolean(false)
+        val started = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setResponseCode(207).setBody(
+                "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/</d:href><d:propstat><d:prop>" +
+                    "<d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status>" +
+                    "</d:propstat></d:response>" + " ".repeat(100_000) + "</d:multistatus>").apply {
+                if (slow.get() && repository.transfers.calls.any { it.request().method == "PROPFIND" }) {
+                    started.countDown(); throttleBody(1, 100, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+        var connection: String? = null
+        try {
+            server.start()
+            connection = repository.addConnection("Metadata cancellation", server.url("/").toString(), "", "")
+            slow.set(true)
+            requestSync(app, manual = true)
+            assertTrue(started.await(10, TimeUnit.SECONDS))
+            assertTrue(repository.transfers.calls.any { it.request().method == "PROPFIND" })
+            delay(300)
+            work.cancelUniqueWork("requested-sync").result.get()
+            withTimeout(10_000) { while (repository.busy.value != null) delay(100) }
+            assertTrue(repository.transfers.calls.isEmpty())
+        } finally {
+            slow.set(false)
+            work.cancelUniqueWork("requested-sync").result.get()
+            try {
+                DavClient.cancelTransfers(repository.transfers)
+                withTimeout(10_000) { while (repository.busy.value != null) delay(100) }
+                connection?.let { repository.removeConnection(it) }
+            } finally { server.shutdown() }
+        }
+    }
+
     @Test fun stoppingForegroundDownloadRetainsCheckpointAndTheNextWorkerResumes() = runBlocking(Dispatchers.IO) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AxesApplication
         val repository = app.repository

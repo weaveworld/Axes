@@ -196,6 +196,11 @@ and safe repair of an identical cached copy. Keep credentials out of build outpu
 8. **Transfer settings** also offers unmetered-network and charging-only preferences for background synchronization.
    **Sync now** runs when connected and overrides those background preferences. Long-running workers show progress
    with **Stop this run**; cancellation closes active transfer sockets while preserving pending sources and checkpoints.
+9. Background shared-file checks reuse a hash while size, full local modification time and file identity match a
+   verified observation. Startup, manual checks and daily audits read contents again. Missing or unstable provider
+   metadata falls back to content checks. Independent connections share the same transfer limit; fixed upload workers
+   refill available slots and interleave small and large files, retaining metadata-operation barriers and draining
+   existing upload snapshots before staging new sources.
 
 ## Current limits
 

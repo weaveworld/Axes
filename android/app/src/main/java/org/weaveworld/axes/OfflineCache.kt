@@ -247,7 +247,7 @@ class OfflineCache(private val context: Context) {
         recovery.delete()
     }
 
-    @Synchronized fun changed(id: String, expectedModified: Long? = null): Boolean {
+    @Synchronized fun changed(id: String, expectedModified: Long? = null, verifyContents: Boolean = true): Boolean {
         val entry = files.optJSONObject(id) ?: return false
         val privateFile = File(privateDirectory, id)
         if (entry.has("writing")) {
@@ -263,8 +263,25 @@ class OfflineCache(private val context: Context) {
         val modified = cached.modified()
         val previous = entry.optLong("modified", expectedModified ?: modified)
         if (!entry.has("modified")) { entry.put("modified", previous); save() }
-        return sha256(cached) != entry.optString("hash") ||
-            previous >= 0 && modified > 0 && previous / 1000 != modified / 1000
+        val stat = cached.open().use { Os.fstat(it.fileDescriptor) }
+        val identity = "${stat.st_dev}:${stat.st_ino}"
+        val now = System.currentTimeMillis()
+        // Metadata is a background hint only. Startup, manual checks and daily audits still read the bytes.
+        if (!verifyContents && modified > 0 && entry.optLong("checkedAt") > now - 86_400_000 &&
+            entry.optLong("checkedSize", -1) == stat.st_size && entry.optLong("checkedModified", -1) == modified &&
+            entry.optString("checkedIdentity") == identity && entry.optString("checkedHash") == entry.optString("hash"))
+            return previous >= 0 && previous / 1000 != modified / 1000
+        val hash = sha256(cached)
+        val after = cached.open().use { Os.fstat(it.fileDescriptor) }
+        if (after.st_dev != stat.st_dev || after.st_ino != stat.st_ino || after.st_size != stat.st_size || cached.modified() != modified)
+            return true
+        val changed = hash != entry.optString("hash") || previous >= 0 && modified > 0 && previous / 1000 != modified / 1000
+        if (!changed) {
+            entry.put("checkedSize", stat.st_size).put("checkedModified", modified).put("checkedIdentity", identity)
+                .put("checkedHash", hash).put("checkedAt", now)
+            save()
+        }
+        return changed
     }
 
     @Synchronized fun accept(id: String, hash: String) {

@@ -52,10 +52,12 @@ class DavClient(url: String, private val username: String, private val password:
             val discovery = request(path, true).header("Depth", "0").method("PROPFIND", """
                 <d:propfind xmlns:d="DAV:"><d:prop><d:supported-report-set/></d:prop></d:propfind>
             """.trimIndent().toRequestBody(XML)).build()
-            http.newCall(discovery).execute().use { response ->
+            val call = http.newCall(discovery)
+            transfers.calls.add(call)
+            try { call.execute().use { response ->
                 if (!response.isSuccessful) throw DavException(response.code, "Cannot read folder")
                 if (!parse(response.body!!.string()).contains("sync-collection")) return propfind(path)
-            }
+            } } finally { transfers.calls.remove(call) }
         }
         val entries = linkedMapOf<String, DavEntry>()
         val deleted = linkedSetOf<String>()
@@ -67,7 +69,9 @@ class DavClient(url: String, private val username: String, private val password:
             val report = """<d:sync-collection xmlns:d="DAV:"><d:sync-token>$escaped</d:sync-token>
                 <d:sync-level>1</d:sync-level><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/>
                 <d:getlastmodified/></d:prop></d:sync-collection>""".trimIndent()
-            http.newCall(request(path, true).method("REPORT", report.toRequestBody(XML)).build()).execute().use { response ->
+            val call = http.newCall(request(path, true).method("REPORT", report.toRequestBody(XML)).build())
+            transfers.calls.add(call)
+            try { call.execute().use { response ->
                 if (response.code == 405 || response.code == 501) return propfind(path)
                 if (response.code == 403 && !restarted && token != null &&
                     parse(response.body!!.string()).contains("valid-sync-token")) {
@@ -86,34 +90,39 @@ class DavClient(url: String, private val username: String, private val password:
                     if (!seen.add(next) || next == token) throw IOException("DAV sync pagination did not advance")
                     token = next
                 }
-            }
+            } } finally { transfers.calls.remove(call) }
         }
     }
 
     private fun propfind(path: String): DavListing {
         val body = """<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>
             <d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>""".trimIndent()
-        http.newCall(request(path, true).header("Depth", "1").method("PROPFIND", body.toRequestBody(XML)).build()).execute().use {
+        val call = http.newCall(request(path, true).header("Depth", "1").method("PROPFIND", body.toRequestBody(XML)).build())
+        transfers.calls.add(call)
+        try { call.execute().use {
             if (it.code != 207) throw DavException(it.code, "Cannot list folder")
             return listing(parse(it.body!!.string()), path, report = false)
-        }
+        } } finally { transfers.calls.remove(call) }
     }
 
     fun stat(path: String, directory: Boolean = false): DavEntry? {
         val body = """<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>
             <d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>""".trimIndent()
-        http.newCall(request(path, directory).header("Depth", "0").method("PROPFIND", body.toRequestBody(XML)).build()).execute().use {
+        val call = http.newCall(request(path, directory).header("Depth", "0").method("PROPFIND", body.toRequestBody(XML)).build())
+        transfers.calls.add(call)
+        try { call.execute().use {
             if (it.code == 404) return null
             if (it.code != 207) throw DavException(it.code, "Cannot read file properties")
             return parse(it.body!!.string()).children.filter { n -> n.name == "response" }.mapNotNull { n -> entry(n) }
                 .firstOrNull { n -> n.path == path }
-        }
+        } } finally { transfers.calls.remove(call) }
     }
 
     fun download(path: String, target: File, etag: String? = null, size: Long = -1, resume: Boolean = false): DavDownload {
         val journal = File(target.path + ".resume")
         val identity = listOf(root.toString(), username, path, etag.orEmpty(), size.toString()).joinToString("") { "${it.length}:$it" }
         val strong = etag != null && !etag.startsWith("W/")
+        var completeLength = size
         var offset = if (resume && strong && target.exists() && journal.exists() && journal.readText() == identity)
             target.length().takeIf { size < 0 || it < size } ?: 0 else 0
         if (resume) {
@@ -136,6 +145,7 @@ class DavClient(url: String, private val username: String, private val password:
                 if (offset <= 0 || it.code != 206 || tag != etag || from != offset || total == null || to != total - 1 ||
                     size >= 0 && total != size || it.body!!.contentLength().let { count -> count >= 0 && count != total - offset })
                     throw DavException(it.code, "Cannot validate resumed download")
+                completeLength = total
             }
             if (it.header("Content-Encoding")?.equals("identity", true) == false)
                 throw IOException("A byte-range download requires an unencoded representation")
@@ -158,8 +168,12 @@ class DavClient(url: String, private val username: String, private val password:
                     total
                 } }
             }
-            if (size >= 0 && (tag == null || tag == etag) && bytes != size)
+            if (completeLength >= 0 && (tag == null || tag == etag) && bytes != completeLength)
+            {
+                // Retain the previous checkpoint, excluding bytes from a completed but malformed response.
+                java.io.RandomAccessFile(target, "rw").use { file -> file.setLength(offset); file.fd.sync() }
                 throw IOException("Download length differs from the DAV listing for $path")
+            }
             if (resume) check(!journal.exists() || journal.delete()) { "Cannot retire download checkpoint" }
             val modified = it.header("Last-Modified")?.let { date -> runCatching {
                 ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
@@ -207,16 +221,20 @@ class DavClient(url: String, private val username: String, private val password:
     }
 
     fun mkdir(path: String) {
-        http.newCall(request(path, true).method("MKCOL", ByteArray(0).toRequestBody()).build()).execute().use {
+        val call = http.newCall(request(path, true).method("MKCOL", ByteArray(0).toRequestBody()).build())
+        transfers.calls.add(call)
+        try { call.execute().use {
             if (!it.isSuccessful) throw DavException(it.code, "Cannot create folder")
-        }
+        } } finally { transfers.calls.remove(call) }
     }
 
     fun delete(path: String, etag: String) {
         require(!etag.startsWith("W/") && etag.startsWith('"')) { "Server must supply a strong ETag to delete a file" }
-        http.newCall(request(path).header("If-Match", etag).delete().build()).execute().use {
+        val call = http.newCall(request(path).header("If-Match", etag).delete().build())
+        transfers.calls.add(call)
+        try { call.execute().use {
             if (it.code !in listOf(200, 204, 404)) throw DavException(it.code, "Cannot delete file")
-        }
+        } } finally { transfers.calls.remove(call) }
     }
 
     fun move(path: String, destination: String, etag: String) {
@@ -224,11 +242,13 @@ class DavClient(url: String, private val username: String, private val password:
         val target = url(destination)
         // Reverse proxies may reject their own public origin. A path-only destination stays on this server.
         for (address in listOf(target.toString(), target.encodedPath)) {
-            http.newCall(request(path).header("If-Match", etag).header("Destination", address)
-                .header("Overwrite", "F").method("MOVE", null).build()).execute().use {
+            val call = http.newCall(request(path).header("If-Match", etag).header("Destination", address)
+                .header("Overwrite", "F").method("MOVE", null).build())
+            transfers.calls.add(call)
+            try { call.execute().use {
                 if (it.code == 201 || it.code == 204) return
                 if (it.code != 502 || address == target.encodedPath) throw DavException(it.code, "Cannot rename file")
-            }
+            } } finally { transfers.calls.remove(call) }
         }
     }
 

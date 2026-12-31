@@ -29,6 +29,53 @@ import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class RepositoryTest {
+    @Test fun freeUploadSlotIsRefilledBeforeSlowPeersFinish() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "pool-source").apply { writeText("bytes") }
+        repeat(5) { repository.importFile(connectionId, "", "pool-$it.txt", source) }
+        val firstTwo = java.util.concurrent.atomic.AtomicInteger()
+        val fourth = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT") {
+                    val count = firstTwo.incrementAndGet()
+                    if (count <= 2) check(release.await(15, TimeUnit.SECONDS))
+                    if (count >= 4) fourth.countDown()
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try { assertTrue(fourth.await(10, TimeUnit.SECONDS)) } finally { release.countDown() }
+        assertTrue(withTimeout(20_000) { syncing.await() })
+        assertEquals(5, files.size)
+    }
+
+    @Test fun anotherConnectionUsesAFreeSlotWhileItsPeerStillHasBlockedUploads() = runBlocking(Dispatchers.IO) {
+        val second = repository.addConnection("Z second connection", server.url("/").toString(), "", "")
+        val source = File(context.filesDir, "fair-source").apply { writeText("bytes") }
+        repeat(8) { repository.importFile(connectionId, "", "main-$it.txt", source) }
+        repository.importFile(second, "", "other.txt", source)
+        val main = java.util.concurrent.atomic.AtomicInteger()
+        val other = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT" && request.path == "/other.txt") other.countDown()
+                if (request.method == "PUT" && request.path!!.startsWith("/main-") && main.incrementAndGet() <= 2)
+                    check(release.await(15, TimeUnit.SECONDS))
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        try { assertTrue(other.await(10, TimeUnit.SECONDS)) } finally { release.countDown() }
+        assertTrue(withTimeout(20_000) { syncing.await() })
+        assertEquals(9, files.size)
+        assertTrue(database.dao().operations(second).isEmpty())
+    }
+
     @Test fun retryStateAndSnapshotSurviveRestartAndManualRetry() = runBlocking(Dispatchers.IO) {
         val source = File(context.filesDir, "retry-source").apply { writeText("pending bytes") }
         repository.importFile(connectionId, "", "retry.txt", source)

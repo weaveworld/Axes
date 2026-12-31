@@ -33,6 +33,30 @@ import java.util.concurrent.ConcurrentHashMap
 /** Requires a real local folder grant; pass sharedOfflineTree after selecting that folder on a disposable device. */
 @RunWith(AndroidJUnit4::class)
 class OfflineChangesTest {
+    @Test fun backgroundMetadataHintsKeepManualAndExpiredContentAudits() = runBlocking(Dispatchers.IO) {
+        val uri = create(folder, "audit.txt", "first")
+        assertTrue(repository.sync(connectionId))
+        assertTrue(repository.sync())
+        val document = database.dao().documentAt(connectionId, "audit.txt")!!
+        val cached = repository.cachedFile(document.id)
+        org.junit.Assume.assumeTrue(cached.canSetModified)
+        val modified = cached.modified()
+        val stateFile = File(context.filesDir, "offline.json")
+        val checked = JSONObject(stateFile.readText()).getJSONObject("files").getJSONObject(document.id).getLong("checkedAt")
+        assertTrue(repository.sync(background = true))
+        assertEquals(checked, JSONObject(stateFile.readText()).getJSONObject("files").getJSONObject(document.id).getLong("checkedAt"))
+        context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write("other".toByteArray()) }
+        assertTrue(cached.repairModified(modified, sha256(cached)))
+        assertTrue(repository.sync(background = true))
+        assertEquals("first", files["audit.txt"]!!.first)
+        val expired = JSONObject(stateFile.readText())
+        expired.getJSONObject("files").getJSONObject(document.id).put("checkedAt", 0)
+        stateFile.writeText(expired.toString())
+        assertTrue(OfflineCache(context).changed(document.id, modified, verifyContents = false))
+        assertTrue(repository.sync(retryPending = true))
+        assertEquals("other", files["audit.txt"]!!.first)
+    }
+
     private lateinit var context: Context
     private lateinit var database: AxesDatabase
     private lateinit var repository: Repository

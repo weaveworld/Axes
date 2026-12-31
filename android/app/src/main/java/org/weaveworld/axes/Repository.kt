@@ -42,6 +42,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     private val edits = File(context.filesDir, "edits").apply { mkdirs() }
     private val openEditors = mutableSetOf<String>()
     @Volatile private var recovered = false
+    private var auditedSinceStart = false
 
     init { offline.transfers = transfers; transfers.registerSnapshots(payloads) }
 
@@ -126,7 +127,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         requestSync(context)
     }
 
-    private fun reconcileOffline() {
+    private fun reconcileOffline(verifyContents: Boolean = true) {
         for (connection in dao.connections()) {
             for (stored in dao.documents(connection.id)) {
                 var document = stored
@@ -154,7 +155,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 if (offline.root == null) continue
                 if (offline.sharedUri(document.id) != null) {
                     offline.rename(document)
-                    if (offline.changed(document.id, document.localModified)) {
+                    if (offline.changed(document.id, document.localModified, verifyContents)) {
                         require(document.id !in openEditors && dao.documentOperations(document.id).none { !it.kind.startsWith("UPLOAD") }) {
                             "Close the editor or finish the pending operation for ${document.path}"
                         }
@@ -320,7 +321,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         transfers.slots.withPermit { gate.withLock { recoverEdits(); reconcileOffline(); ensureCached(id) } }
     }
 
-    private fun ensureCached(id: String, allowStale: Boolean = true): CachedContent {
+    private fun ensureCached(id: String, allowStale: Boolean = true, verifyContents: Boolean = true): CachedContent {
         var document = dao.document(id) ?: throw IOException("File no longer exists")
         require(!document.directory) { "Select a file" }
         var file = localContent(document)
@@ -343,7 +344,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             file = offline.content(id)
         }
         if (file.exists() && (document.dirty || !document.remote || !document.stale && document.contentEtag == document.etag)) {
-            if (!document.dirty && document.remote && (offline.sharedUri(id) != null && offline.changed(id, document.localModified) ||
+            if (!document.dirty && document.remote && (offline.sharedUri(id) != null && offline.changed(id, document.localModified, verifyContents) ||
                 document.localModified != null && file.modified() / 1000 != document.localModified / 1000 &&
                     sha256(file) == document.contentHash)) {
                 if (offline.sharedUri(id) != null) queueShared(document, file.uri, document.contentEtag, document.contentHash)
@@ -617,7 +618,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         syncGate.withLock {
             if (retryPending) storageError.value = null
             if (storageError.value != null) return@withLock false
-            var successful = true
+            val verifyContents = !background || retryPending || offlineConnectionId != null || !auditedSinceStart
             try {
                 transfers.checkSpace(context.filesDir.usableSpace)
                 gate.withLock {
@@ -656,164 +657,180 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                         }
                         dao.put(Event(connectionId = connection.id, message = "Scanned shared offline changes"))
                     }
-                    reconcileOffline()
+                    reconcileOffline(verifyContents)
+                    auditedSinceStart = true
                 }
-                connections@ for (connection in dao.connections().filterNot(Connection::paused)) {
-                    gate.withLock { busy.value = "Synchronizing ${connection.name}" }
-                    try {
-                        val client = DavClient(connection.url, connection.username, vault.password(connection.id), transfers)
-                        val queued = dao.operations(connection.id).sortedWith(compareBy<Operation> {
-                            when (it.kind) { "MKCOL" -> 0; "UPLOAD", "UPLOAD_VERIFY" -> 1; else -> 2 }
-                        }.thenBy { it.kind.startsWith("UPLOAD") && it.payload == null })
-                        val deletions = queued.filter { it.kind == "DELETE" }
-                        val tracked = dao.documents(connection.id).count { it.remote && !it.directory }
-                        if (deletions.size >= 100 || deletions.size >= 20 && deletions.size >= tracked)
-                            gate.withLock { deletions.filterNot(Operation::deletionApproved).forEach { old ->
-                                dao.operation(old.id)?.let { dao.put(it.copy(reviewRequired = true)) }
-                            } }
-                        val queuedIds = queued.mapTo(hashSetOf(), Operation::id)
-                        // Keep metadata operations as barriers; upload only independent files concurrently.
-                        var index = 0
-                        while (index < queued.size) {
-                            val batch = if (queued[index].kind.startsWith("UPLOAD")) queued.drop(index)
-                                .takeWhile { it.kind.startsWith("UPLOAD") }.take(transfers.maximumTransfers) else listOf(queued[index])
-                            index += batch.size
-                            coroutineScope {
-                                batch.map { candidate -> async(Dispatchers.IO) {
-                                    transfers.slots.withPermit {
-                                        currentCoroutineContext().ensureActive()
-                                        // Automatic passes retain verification failures until an explicit retry.
-                                        if (candidate.kind == "UPLOAD_VERIFY" && !retryPending) {
-                                            successful = false
-                                            return@withPermit
-                                        }
-                                        val operation = gate.withLock {
-                                            if (dao.connection(connection.id)?.paused != false) null else dao.operation(candidate.id)
-                                                ?.takeIf { it.documentId !in openEditors && !TransferPolicy.ignoredPath.containsMatchIn(it.path) }
-                                                ?.also { transferring.add(it.documentId) }
-                                        } ?: return@withPermit
-                                        try {
-                                            if (operation.reviewRequired && !operation.deletionApproved) {
-                                                successful = false
-                                                return@withPermit
-                                            }
-                                            val document = dao.document(operation.documentId) ?: return@withPermit
-                                            val revision = "${operation.kind}\n${operation.baseEtag}\n${operation.baseHash}\n" +
-                                                "${document.contentHash}\n${document.modified}\n${document.etag}\n${operation.destination}"
-                                            if (background && !retryPending && operation.failedRevision == revision &&
-                                                (operation.nextAttempt == null || operation.nextAttempt > System.currentTimeMillis())) {
-                                                successful = false
-                                                return@withPermit
-                                            }
-                                            if (!successful && operation.kind in listOf("DELETE", "MOVE"))
-                                                throw IOException("Waiting for pending file transfers before removing the old location")
-                                            execute(client, operation)
-                                        } catch (e: Exception) {
-                                            if (e is kotlinx.coroutines.CancellationException || TransferPolicy.isDiskFull(e)) throw e
-                                            successful = false
-                                            gate.withLock {
-                                                dao.operation(operation.id)?.let { current ->
-                                                    val document = dao.document(current.documentId)
-                                                    val revision = "${current.kind}\n${current.baseEtag}\n${current.baseHash}\n" +
-                                                        "${document?.contentHash}\n${document?.modified}\n${document?.etag}\n${current.destination}"
-                                                    val temporary = e !is SecurityException &&
-                                                        (e !is DavException || e.status in listOf(404, 408, 412, 423, 429) || e.status >= 500)
-                                                    val next = if (temporary) System.currentTimeMillis() +
-                                                        minOf(300_000L, 1000L shl minOf(current.attempts + 1, 8)) +
-                                                        kotlin.random.Random.nextLong(500) else null
-                                                    dao.put(current.copy(error = e.message ?: "Transfer failed", attempts = current.attempts + 1,
-                                                        nextAttempt = next, failedRevision = revision))
+                val successful = coroutineScope {
+                    dao.connections().filterNot(Connection::paused).map { connection -> async(Dispatchers.IO) connection@ {
+                        var successful = true
+                        gate.withLock { busy.value = "Synchronizing ${connection.name}" }
+                        try {
+                            val client = DavClient(connection.url, connection.username, vault.password(connection.id), transfers)
+                            val queued = dao.operations(connection.id).sortedWith(compareBy<Operation> {
+                                when (it.kind) { "MKCOL" -> 0; "UPLOAD", "UPLOAD_VERIFY" -> 1; else -> 2 }
+                            }.thenBy { it.kind.startsWith("UPLOAD") && it.payload == null })
+                            val deletions = queued.filter { it.kind == "DELETE" }
+                            val tracked = dao.documents(connection.id).count { it.remote && !it.directory }
+                            if (deletions.size >= 100 || deletions.size >= 20 && deletions.size >= tracked)
+                                gate.withLock { deletions.filterNot(Operation::deletionApproved).forEach { old ->
+                                    dao.operation(old.id)?.let { dao.put(it.copy(reviewRequired = true)) }
+                                } }
+                            val queuedIds = queued.mapTo(hashSetOf(), Operation::id)
+                            // Keep metadata operations as barriers; upload only independent files concurrently.
+                            var index = 0
+                            while (index < queued.size) {
+                                val group = if (queued[index].kind.startsWith("UPLOAD")) queued.drop(index)
+                                    .takeWhile { it.kind.startsWith("UPLOAD") && (it.payload == null) == (queued[index].payload == null) }
+                                    else listOf(queued[index])
+                                index += group.size
+                                val sizes = dao.documents(connection.id).associate { it.id to it.size }
+                                val ordered = group.sortedBy { sizes[it.documentId] ?: 0 }
+                                val batch = mutableListOf<Operation>()
+                                var first = 0; var last = ordered.lastIndex
+                                while (first <= last) batch.add(if (batch.size % 4 == 3) ordered[last--] else ordered[first++])
+                                coroutineScope {
+                                    val next = java.util.concurrent.atomic.AtomicInteger()
+                                    // Fixed workers refill a free slot immediately; a slow sibling never holds up a whole batch.
+                                    List(minOf(batch.size, transfers.maximumTransfers)) { async(Dispatchers.IO) {
+                                        while (true) {
+                                            val candidate = batch.getOrNull(next.getAndIncrement()) ?: break
+                                            transfers.slots.withPermit {
+                                                currentCoroutineContext().ensureActive()
+                                                // Automatic passes retain verification failures until an explicit retry.
+                                                if (candidate.kind == "UPLOAD_VERIFY" && !retryPending) {
+                                                    successful = false
+                                                    return@withPermit
                                                 }
-                                                dao.document(operation.documentId)?.let { dao.put(it.copy(error = e.message)) }
-                                                dao.put(Event(connectionId = connection.id, message = "${operation.path}: ${e.message}", error = true))
-                                            }
-                                        } finally { gate.withLock { transferring.remove(operation.documentId) } }
-                                    }
-                                } }.awaitAll()
-                            }
-                        }
-                        var pinFailure: String? = null
-                        val folders = java.util.ArrayDeque<String>()
-                        folders.add("")
-                        dao.collections(connection.id).map(CollectionState::path).filter(String::isNotEmpty).forEach(folders::add)
-                        val visited = hashSetOf<String>()
-                        while (folders.isNotEmpty()) {
-                            currentCoroutineContext().ensureActive()
-                            val path = folders.removeFirst()
-                            if (!visited.add(path)) continue
-                            val pinned = gate.withLock {
-                                if (dao.connection(connection.id)?.paused != false) return@withLock null
-                                if (path.isNotEmpty() && dao.documentAt(connection.id, path)?.remote != true)
-                                    return@withLock emptyList<Document>()
-                                val listing = client.list(path, dao.collection(connection.id, path)?.token)
-                                db.runInTransaction { applyListing(connection.id, path, listing) }
-                                dao.children(connection.id, if (path.isEmpty()) "" else "$path/").filter { it.pinned && it.remote }
-                            } ?: continue@connections
-                            for (document in pinned) {
-                                currentCoroutineContext().ensureActive()
-                                if (document.directory) folders.add(document.path)
-                                else {
-                                    val active = transfers.slots.withPermit { gate.withLock {
-                                        if (dao.connection(connection.id)?.paused != false) return@withLock false
-                                        val current = dao.document(document.id)
-                                        if (current?.pinned == true && current.remote) {
-                                            try {
-                                                ensureCached(current.id, allowStale = false)
-                                            } catch (e: Exception) {
-                                                if (e is kotlinx.coroutines.CancellationException || TransferPolicy.isDiskFull(e)) throw e
-                                                successful = false
-                                                val message = e.message ?: "Offline download failed"
-                                                dao.put(current.copy(error = message))
-                                                val detail = "${current.path}: $message"
-                                                pinFailure = detail
-                                                dao.put(Event(connectionId = connection.id, message = detail, error = true))
+                                                val operation = gate.withLock {
+                                                    if (dao.connection(connection.id)?.paused != false) null else dao.operation(candidate.id)
+                                                        ?.takeIf { it.documentId !in openEditors && !TransferPolicy.ignoredPath.containsMatchIn(it.path) }
+                                                        ?.also { transferring.add(it.documentId) }
+                                                } ?: return@withPermit
+                                                try {
+                                                    if (operation.reviewRequired && !operation.deletionApproved) {
+                                                        successful = false
+                                                        return@withPermit
+                                                    }
+                                                    val document = dao.document(operation.documentId) ?: return@withPermit
+                                                    val revision = "${operation.kind}\n${operation.baseEtag}\n${operation.baseHash}\n" +
+                                                        "${document.contentHash}\n${document.modified}\n${document.etag}\n${operation.destination}"
+                                                    if (background && !retryPending && operation.failedRevision == revision &&
+                                                        (operation.nextAttempt == null || operation.nextAttempt > System.currentTimeMillis())) {
+                                                        successful = false
+                                                        return@withPermit
+                                                    }
+                                                    if (!successful && operation.kind in listOf("DELETE", "MOVE"))
+                                                        throw IOException("Waiting for pending file transfers before removing the old location")
+                                                    execute(client, operation)
+                                                } catch (e: Exception) {
+                                                    if (e is kotlinx.coroutines.CancellationException || TransferPolicy.isDiskFull(e)) throw e
+                                                    successful = false
+                                                    gate.withLock {
+                                                        dao.operation(operation.id)?.let { current ->
+                                                            val document = dao.document(current.documentId)
+                                                            val revision = "${current.kind}\n${current.baseEtag}\n${current.baseHash}\n" +
+                                                                "${document?.contentHash}\n${document?.modified}\n${document?.etag}\n${current.destination}"
+                                                            val temporary = e !is SecurityException &&
+                                                                (e !is DavException || e.status in listOf(404, 408, 412, 423, 429) || e.status >= 500)
+                                                            val next = if (temporary) System.currentTimeMillis() +
+                                                                minOf(300_000L, 1000L shl minOf(current.attempts + 1, 8)) +
+                                                                kotlin.random.Random.nextLong(500) else null
+                                                            dao.put(current.copy(error = e.message ?: "Transfer failed", attempts = current.attempts + 1,
+                                                                nextAttempt = next, failedRevision = revision))
+                                                        }
+                                                        dao.document(operation.documentId)?.let { dao.put(it.copy(error = e.message)) }
+                                                        dao.put(Event(connectionId = connection.id, message = "${operation.path}: ${e.message}", error = true))
+                                                    }
+                                                } finally { gate.withLock { transferring.remove(operation.documentId) } }
                                             }
                                         }
-                                        true
-                                    } }
-                                    if (!active) continue@connections
+                                    } }.awaitAll()
                                 }
                             }
-                        }
-                        val failed = dao.operations(connection.id).firstOrNull { it.error != null }
-                        if (dao.operations(connection.id).any { operation -> operation.error == null &&
-                            operation.id !in queuedIds }) requestSync(context)
-                        for (document in dao.documents(connection.id).filter {
-                            it.cached && !it.directory && !it.dirty && it.remote && !it.stale && it.contentHash != null &&
-                                it.etag != null && !it.etag.startsWith("W/") && it.contentEtag == it.etag
-                        }) gate.withLock {
-                            val current = dao.document(document.id)
-                            if (current != null && !current.dirty && current.remote && !current.stale &&
-                                current.contentEtag == current.etag && current.contentHash == document.contentHash) {
-                                val cached = offline.content(current.id)
-                                if (cached.exists()) {
-                                    // Compare observed dates before normalizing them; identical bytes can carry a local date edit.
-                                    if (offline.sharedUri(current.id) != null && offline.changed(current.id, current.localModified) ||
-                                        current.localModified != null && cached.modified() / 1000 != current.localModified / 1000 &&
-                                            sha256(cached) == current.contentHash) {
-                                        if (offline.sharedUri(current.id) != null)
-                                            queueShared(current, cached.uri, current.contentEtag, current.contentHash)
-                                        else stage(current, File(cached.uri.path!!), current.contentEtag, current.contentHash, publish = false)
-                                        requestSync(context)
-                                    } else {
-                                        if (cached.canSetModified) check(cached.repairModified(current.modified, current.contentHash!!,
-                                            current.localModified)) { "Cached file changed while repairing its date: ${current.path}" }
-                                        if (offline.sharedUri(current.id) != null) offline.accept(current.id, current.contentHash!!)
-                                        dao.put(current.copy(localModified = cached.modified()))
+                            var pinFailure: String? = null
+                            val folders = java.util.ArrayDeque<String>()
+                            folders.add("")
+                            dao.collections(connection.id).map(CollectionState::path).filter(String::isNotEmpty).forEach(folders::add)
+                            val visited = hashSetOf<String>()
+                            while (folders.isNotEmpty()) {
+                                currentCoroutineContext().ensureActive()
+                                val path = folders.removeFirst()
+                                if (!visited.add(path)) continue
+                                val pinned = gate.withLock {
+                                    if (dao.connection(connection.id)?.paused != false) return@withLock null
+                                    if (path.isNotEmpty() && dao.documentAt(connection.id, path)?.remote != true)
+                                        return@withLock emptyList<Document>()
+                                    val listing = client.list(path, dao.collection(connection.id, path)?.token)
+                                    db.runInTransaction { applyListing(connection.id, path, listing) }
+                                    dao.children(connection.id, if (path.isEmpty()) "" else "$path/").filter { it.pinned && it.remote }
+                                } ?: return@connection successful
+                                for (document in pinned) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (document.directory) folders.add(document.path)
+                                    else {
+                                        val active = transfers.slots.withPermit { gate.withLock {
+                                            if (dao.connection(connection.id)?.paused != false) return@withLock false
+                                            val current = dao.document(document.id)
+                                            if (current?.pinned == true && current.remote) {
+                                                try {
+                                                    ensureCached(current.id, allowStale = false, verifyContents = verifyContents)
+                                                } catch (e: Exception) {
+                                                    if (e is kotlinx.coroutines.CancellationException || TransferPolicy.isDiskFull(e)) throw e
+                                                    successful = false
+                                                    val message = e.message ?: "Offline download failed"
+                                                    dao.put(current.copy(error = message))
+                                                    val detail = "${current.path}: $message"
+                                                    pinFailure = detail
+                                                    dao.put(Event(connectionId = connection.id, message = detail, error = true))
+                                                }
+                                            }
+                                            true
+                                        } }
+                                        if (!active) return@connection successful
                                     }
                                 }
                             }
+                            val failed = dao.operations(connection.id).firstOrNull { it.error != null }
+                            if (dao.operations(connection.id).any { operation -> operation.error == null &&
+                                operation.id !in queuedIds }) requestSync(context)
+                            for (document in dao.documents(connection.id).filter {
+                                it.cached && !it.directory && !it.dirty && it.remote && !it.stale && it.contentHash != null &&
+                                    it.etag != null && !it.etag.startsWith("W/") && it.contentEtag == it.etag
+                            }) gate.withLock {
+                                val current = dao.document(document.id)
+                                if (current != null && !current.dirty && current.remote && !current.stale &&
+                                    current.contentEtag == current.etag && current.contentHash == document.contentHash) {
+                                    val cached = offline.content(current.id)
+                                    if (cached.exists()) {
+                                        // Compare observed dates before normalizing them; identical bytes can carry a local date edit.
+                                        if (offline.sharedUri(current.id) != null && offline.changed(current.id, current.localModified, verifyContents) ||
+                                            current.localModified != null && cached.modified() / 1000 != current.localModified / 1000 &&
+                                                sha256(cached) == current.contentHash) {
+                                            if (offline.sharedUri(current.id) != null)
+                                                queueShared(current, cached.uri, current.contentEtag, current.contentHash)
+                                            else stage(current, File(cached.uri.path!!), current.contentEtag, current.contentHash, publish = false)
+                                            requestSync(context)
+                                        } else {
+                                            if (cached.canSetModified) check(cached.repairModified(current.modified, current.contentHash!!,
+                                                current.localModified)) { "Cached file changed while repairing its date: ${current.path}" }
+                                            if (offline.sharedUri(current.id) != null) offline.accept(current.id, current.contentHash!!)
+                                            dao.put(current.copy(localModified = cached.modified()))
+                                        }
+                                    }
+                                }
+                            }
+                            val error = failed?.let { "${it.path}: ${it.error}" } ?: pinFailure
+                            if (error == null) dao.synced(connection.id, System.currentTimeMillis())
+                            else dao.syncFailed(connection.id, error)
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            if (TransferPolicy.isDiskFull(e)) throw e
+                            successful = false
+                            dao.syncFailed(connection.id, e.message)
+                            dao.put(Event(connectionId = connection.id, message = e.message ?: "Synchronization failed", error = true))
                         }
-                        val error = failed?.let { "${it.path}: ${it.error}" } ?: pinFailure
-                        if (error == null) dao.synced(connection.id, System.currentTimeMillis())
-                        else dao.syncFailed(connection.id, error)
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                        if (TransferPolicy.isDiskFull(e)) throw e
-                        successful = false
-                        dao.syncFailed(connection.id, e.message)
-                        dao.put(Event(connectionId = connection.id, message = e.message ?: "Synchronization failed", error = true))
-                    }
+                        successful
+                    } }.awaitAll().all { it }
                 }
                 gate.withLock {
                     // A fixed 512 MiB budget applies only to clean, unpinned cache files.
