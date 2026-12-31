@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
@@ -17,12 +18,12 @@ public sealed record DownloadedFile(string Filename, string Hash, string? ETag, 
 public sealed record UploadedFile(string? ETag, DateTimeOffset? Modified, string? Checksum = null);
 public sealed record RemoteListing(Dictionary<string, RemoteEntry> Entries, Dictionary<string, string?> Tokens);
 
-public sealed class FileTransfer(string action, string path, long? total)
+public sealed class FileTransfer(string action, string path, long? total, long start = 0)
 {
     public string Action { get; } = action;
     public string Path { get; } = path;
     public long? Total { get; } = total;
-    private long bytes;
+    private long bytes = start;
     public long Bytes => Interlocked.Read(ref bytes);
 
     internal async Task CopyAsync(Stream source, Stream destination, CancellationToken cancellationToken,
@@ -321,22 +322,50 @@ public sealed class WebDavClient
     }
 
     public async Task<DownloadedFile> DownloadAsync(string path, string filename, string? etag,
-        CancellationToken cancellationToken, string action = "Downloading", long? expectedLength = null)
+        CancellationToken cancellationToken, string action = "Downloading", long? expectedLength = null, bool resume = false)
     {
+        var journal = filename + ".resume";
+        var identity = JsonSerializer.Serialize(new { Url = Root.AbsoluteUri, Account, Path = path, ETag = etag, Length = expectedLength });
+        var strong = etag is not null && !etag.StartsWith("W/", StringComparison.Ordinal);
+        var offset = resume && strong && File.Exists(filename) && File.Exists(journal) &&
+            File.ReadAllText(journal) == identity ? new FileInfo(filename).Length : 0;
+        if (expectedLength is not null && offset >= expectedLength)
+            offset = 0;
+        if (resume)
+        {
+            if (offset == 0)
+                File.Delete(filename);
+            // The on-disk length is the checkpoint. An incomplete journal only causes a fresh download.
+            File.WriteAllText(journal, identity);
+        }
         using var request = new HttpRequestMessage(HttpMethod.Get,
             new Uri(Root, string.Join('/', path.Split('/').Select(Uri.EscapeDataString))));
-        if (etag is not null && !etag.StartsWith("W/", StringComparison.Ordinal))
-            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
+        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
+        if (strong)
+            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag!));
+        if (offset > 0)
+            request.Headers.Range = new RangeHeaderValue(offset, null);
         using var response = await SendAsync(request, cancellationToken, HttpCompletionOption.ResponseHeadersRead);
-        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentRange is not null)
+        if (response.Content.Headers.ContentEncoding.Any(e => !e.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("A byte-range download requires an unencoded representation.");
+        if (response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentRange is null)
+            offset = 0; // A server can ignore Range. Replace the partial copy rather than append a full response.
+        else if (offset <= 0 || response.StatusCode != HttpStatusCode.PartialContent ||
+            response.Headers.ETag?.ToString() != etag || response.Content.Headers.ContentRange is not { Unit: "bytes" } range ||
+            range.From != offset || range.To < range.From || range.Length is null ||
+            expectedLength is not null && range.Length != expectedLength || range.To != range.Length - 1 ||
+            response.Content.Headers.ContentLength is { } count && count != range.To - range.From + 1)
             throw new HttpRequestException($"Expected a complete download for {path}, got HTTP {(int)response.StatusCode}.",
                 null, response.StatusCode);
-        var transfer = new FileTransfer(action, path, response.Content.Headers.ContentLength);
-        using var disk = Transfers.ReserveDisk(filename, response.Content.Headers.ContentLength ?? expectedLength ?? 0);
+        var transfer = new FileTransfer(action, path, expectedLength ?? response.Content.Headers.ContentLength + offset, offset);
+        using var disk = Transfers.ReserveDisk(filename, response.Content.Headers.ContentLength ?? Math.Max(0, (expectedLength ?? 0) - offset));
         transfers.TryAdd(transfer, 0);
         try
         {
-            await using var destination = new FileStream(filename, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            await using var destination = new FileStream(filename, resume ? FileMode.OpenOrCreate : FileMode.CreateNew,
+                FileAccess.Write, FileShare.None);
+            destination.SetLength(offset);
+            destination.Position = offset;
             await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
             await transfer.CopyAsync(source, destination, cancellationToken, Transfers);
             if (expectedLength is not null && destination.Length != expectedLength)
@@ -344,6 +373,8 @@ public sealed class WebDavClient
             destination.Flush(true);
         }
         finally { transfers.TryRemove(transfer, out _); }
+        if (resume)
+            File.Delete(journal);
         var modified = response.Content.Headers.LastModified;
         if (modified is not null)
             File.SetLastWriteTimeUtc(filename, modified.Value.UtcDateTime);

@@ -60,6 +60,7 @@
               <Button x:Name="PauseButton" Content="Pause" Click="PauseSync"/>
               <Button x:Name="KeepLocalButton" Content="Always local…" Click="KeepLocal"/>
               <Button x:Name="FreeSpaceButton" Content="Free up space…" Click="FreeSpace"/>
+              <Button x:Name="ReviewDeletionsButton" Content="Review deletions…" Click="ReviewDeletions" Visibility="Collapsed"/>
             </WrapPanel>
             <TextBlock x:Name="Issue" Foreground="#A63030" TextWrapping="Wrap" Margin="0,10,0,0">
               <TextBlock.Style>

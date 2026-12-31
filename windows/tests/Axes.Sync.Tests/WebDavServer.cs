@@ -23,6 +23,8 @@ internal sealed class WebDavServer : IAsyncDisposable
     public ConcurrentDictionary<string, ServerFile> Files { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, byte> Directories { get; } = new(StringComparer.Ordinal);
     public ConcurrentQueue<string> Requests { get; } = [];
+    public ConcurrentQueue<string> DownloadRanges { get; } = [];
+    public bool IgnoreRanges { get; set; }
     public bool SupportsLocks { get; set; } = true;
     public Action<string>? BeforeLock { get; set; }
     private readonly ConcurrentDictionary<string, string> locks = new();
@@ -310,6 +312,7 @@ internal sealed class WebDavServer : IAsyncDisposable
             }
             if (method == "GET")
             {
+                DownloadRanges.Enqueue(context.Request.Headers.Range.ToString());
                 DuringGet?.Invoke(path);
                 if (FailGetPath == path)
                 {
@@ -325,6 +328,16 @@ internal sealed class WebDavServer : IAsyncDisposable
                     context.Response.StatusCode = 206;
                     context.Response.Headers.ContentRange = $"bytes 0-3/{Encoding.UTF8.GetByteCount(file.Content)}";
                     await context.Response.WriteAsync(file.Content[..4]);
+                    return;
+                }
+                if (!IgnoreRanges && context.Request.Headers.Range.ToString() is { Length: > 0 } range)
+                {
+                    var bytes = Encoding.UTF8.GetBytes(file.Content);
+                    var start = int.Parse(range[6..^1]);
+                    context.Response.StatusCode = 206;
+                    context.Response.ContentLength = bytes.Length - start;
+                    context.Response.Headers.ContentRange = $"bytes {start}-{bytes.Length - 1}/{bytes.Length}";
+                    await context.Response.Body.WriteAsync(bytes.AsMemory(start));
                     return;
                 }
                 if (TruncateDownload)

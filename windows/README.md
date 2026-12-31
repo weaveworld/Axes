@@ -33,6 +33,13 @@ dotnet test Axes.slnx -c Release --no-build
 ```
 
 Tests run against an isolated loopback WebDAV server using real HTTP requests and temporary local folders.
+
+Large deletion batches (100 items, or all tracked items when at least 20 are affected) wait for **Review deletions**.
+Approval records the specific paths and versions and survives restart; unrelated uploads continue. Pending upload
+records and payloads are preserved by additive database changes. Automatic transfer retries retain their deadlines
+across restart; permission failures wait for a changed revision or **Sync now**. Interrupted full-file downloads retain
+their partial bytes and strong ETag and resume with validated HTTP ranges, falling back to a complete download when
+the server ignores ranges. These temporary files remain subject to the free-space reserve.
 They cover two-way synchronization, offline/restart recovery, lost upload responses, partial downloads,
 concurrent edits, conditional-write races, exclusions, deletion ordering, path safety and the console host.
 They do not require access to your WebDAV accounts.

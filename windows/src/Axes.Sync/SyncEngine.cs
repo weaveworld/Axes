@@ -25,13 +25,14 @@ public sealed class SyncEngine : IDisposable
     public event Action<string>? ProgressChanged;
     public event Action<string>? RetryRequested;
 
-    private void DeferFile(string path, Exception error)
+    private void DeferFile(string path, Exception error, string revision = "")
     {
         var busy = error is IOException && (error.HResult & 0xFFFF) is 32 or 33 ||
             error is System.ComponentModel.Win32Exception { NativeErrorCode: 32 or 33 };
         var detail = error.GetBaseException().Message;
         var message = busy ? "File in use." : detail == error.Message ? detail : $"{error.Message} {detail}";
         State.RecordFailure(path, message);
+        State.RecordRetry(path, revision, error);
         log?.Invoke($"Deferred: {path}: {message}");
         if (busy || error is HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or
                 HttpStatusCode.TooManyRequests or HttpStatusCode.Locked or >= (HttpStatusCode)500 }
@@ -244,7 +245,7 @@ public sealed class SyncEngine : IDisposable
 
     public async Task<SyncResult> SyncOnceAsync(CancellationToken cancellationToken = default,
         IReadOnlySet<string>? changes = null, CancellationToken interruptListing = default, bool backgroundPoll = false,
-        IReadOnlyDictionary<string, string>? renames = null, bool retryVerification = false)
+        IReadOnlyDictionary<string, string>? renames = null, bool retryVerification = false, bool respectRetryDelay = false)
     {
         await gate.WaitAsync(cancellationToken);
         try
@@ -277,6 +278,7 @@ public sealed class SyncEngine : IDisposable
             var files = State.ReadFiles();
             var directories = State.ReadDirectories();
             var pending = State.ReadPending();
+            var retries = State.ReadRetries();
             var blocked = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             var local = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var localModified = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -526,6 +528,22 @@ public sealed class SyncEngine : IDisposable
                 .OrderBy(p => files.ContainsKey(p) && (!local.ContainsKey(p) || !remoteEntries.ContainsKey(p)))
                 .ThenBy(p => pending.GetValueOrDefault(p)?.Payload is null)
                 .ThenBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+            // Approval is attached to each exact deletion, so a partially completed batch can resume after restart.
+            var deletionCandidates = paths.Where(p => !excluded.IsMatch(p) && files.TryGetValue(p, out var old) &&
+                    (!local.ContainsKey(p) && remoteEntries.TryGetValue(p, out var entry) && old.ETag == entry.ETag ||
+                     !remoteEntries.ContainsKey(p) && local.GetValueOrDefault(p) == old.Hash &&
+                     (old.Modified is null || old.Modified == localModified.GetValueOrDefault(p))))
+                .Select(p => new DeletionCandidate(p, local.ContainsKey(p) ? "local" : "server",
+                    files[p].Hash + "\n" + remoteEntries.GetValueOrDefault(p)?.ETag + "\n" + localModified.GetValueOrDefault(p)))
+                .Concat(allDirectories.Where(p => !keep.Contains(p) && !ancestors.Contains(p) &&
+                        localDirectories.Contains(p) != remoteEntries.ContainsKey(p))
+                    .Select(p => new DeletionCandidate(p, localDirectories.Contains(p) ? "local" : "server", "directory")))
+                .ToArray();
+            var heldDeletions = State.PlanDeletions(deletionCandidates, files.Count + directories.Count, Included);
+            foreach (var item in deletionCandidates.Where(p => heldDeletions.Contains(p.Path) && files.ContainsKey(p.Path)))
+                State.Queue(item.Path, item.Side == "local" ? "DeleteLocal" : "DeleteRemote",
+                    item.Side == "local" ? files[item.Path].Hash : pending.GetValueOrDefault(item.Path)?.Hash,
+                    pending.GetValueOrDefault(item.Path)?.Payload, pending.GetValueOrDefault(item.Path)?.Modified);
             async Task ProcessFileAsync(string path, CancellationToken transferToken)
             {
                 transferToken.ThrowIfCancellationRequested();
@@ -544,7 +562,17 @@ public sealed class SyncEngine : IDisposable
                 var dateChanged = previous?.Modified is not null && observedModified is not null &&
                     previous.Modified != observedModified;
                 var remoteChanged = previous is null ? entry is not null : entry is null || entry.ETag != previous.ETag;
-                var temporary = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".download");
+                var revision = localHash + "\n" + observedModified + "\n" + entry?.ETag;
+                if (heldDeletions.Contains(path))
+                    return;
+                if (respectRetryDelay && !retryVerification && retries.TryGetValue(path, out var retry) &&
+                    retry.Revision == revision && (retry.NextAttempt is null || retry.NextAttempt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
+                {
+                    deferDeletes = true;
+                    return;
+                }
+                var temporary = Path.Combine(StateDirectory, "transfers",
+                    Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(path.ToUpperInvariant()))) + ".part");
                 DownloadedFile? content = null;
                 FileStream? directSource = null;
                 try
@@ -578,7 +606,7 @@ public sealed class SyncEngine : IDisposable
                         if (entry is not null)
                         {
                             content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, transferToken,
-                                expectedLength: entry.Length);
+                                expectedLength: entry.Length, resume: true);
                             if (content.Hash == change.Hash)
                             {
                                 // The server accepted our earlier PUT. The current local revision supersedes it.
@@ -616,7 +644,7 @@ public sealed class SyncEngine : IDisposable
                     if (entry is not null && verifyDeletion)
                     {
                         content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, transferToken,
-                            expectedLength: entry.Length);
+                            expectedLength: entry.Length, resume: true);
                         // A failed first PUT may never have reached the server. Equal bytes do not prove ownership.
                         remoteChanged = previous is null || content.Hash != change!.Hash && content.Hash != previous.Hash;
                     }
@@ -628,7 +656,7 @@ public sealed class SyncEngine : IDisposable
                         State.Queue(path, localChanged || dateChanged ? "Reconcile" : "Download", localHash,
                             change?.Payload, change?.Modified);
                         content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, transferToken,
-                            expectedLength: entry.Length);
+                            expectedLength: entry.Length, resume: true);
                         remoteChanged = content.Hash != previous?.Hash;
                     }
                     if (dateChanged && !localChanged && entry is not null && entry.Modified?.ToUnixTimeSeconds() == observedModified &&
@@ -670,7 +698,7 @@ public sealed class SyncEngine : IDisposable
                             previousHash = Convert.ToHexString(await SHA256.HashDataAsync(cached, transferToken));
                         }
                         content ??= await remote.DownloadAsync(remotePath, temporary, entry.ETag, transferToken,
-                            expectedLength: entry.Length);
+                            expectedLength: entry.Length, resume: true);
                         var downloadedModified = new DateTimeOffset(File.GetLastWriteTimeUtc(content.Filename)).ToUnixTimeSeconds();
                         if (localHash != content.Hash)
                         {
@@ -851,7 +879,7 @@ public sealed class SyncEngine : IDisposable
                 {
                     if (TransferPolicy.IsDiskFull(error))
                         throw;
-                    DeferFile(path, error);
+                    DeferFile(path, error, revision);
                     blocked.TryAdd(path, 0);
                     if (localHash is not null && localChanged || entry is not null && remoteChanged)
                         deferDeletes = true;
@@ -861,7 +889,11 @@ public sealed class SyncEngine : IDisposable
                 {
                     if (directSource is not null)
                         await directSource.DisposeAsync();
-                    File.Delete(temporary);
+                    if (content is not null || entry is null)
+                    {
+                        File.Delete(temporary);
+                        File.Delete(temporary + ".resume");
+                    }
                 }
             }
             var deletions = paths.Where(p => files.ContainsKey(p) &&
@@ -886,7 +918,7 @@ public sealed class SyncEngine : IDisposable
             if (!deferDeletes)
                 foreach (var path in allDirectories.Reverse())
                 {
-                    if (keep.Contains(path) || ancestors.Contains(path) || protectedSources.Contains(path) ||
+                    if (keep.Contains(path) || ancestors.Contains(path) || protectedSources.Contains(path) || heldDeletions.Contains(path) ||
                         blocked.Keys.Any(p => p.StartsWith(path + "/", StringComparison.OrdinalIgnoreCase)))
                         continue;
                     cancellationToken.ThrowIfCancellationRequested();
