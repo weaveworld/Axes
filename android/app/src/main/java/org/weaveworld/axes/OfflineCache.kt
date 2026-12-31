@@ -45,7 +45,8 @@ class CachedContent(private val context: Context, val uri: Uri) {
             if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0
         }
 
-    fun repairModified(modified: Long, hash: String): Boolean {
+    fun repairModified(modified: Long, hash: String, expectedModified: Long? = null): Boolean {
+        if (expectedModified != null && this.modified() / 1000 != expectedModified / 1000) return false
         if (modified <= 0 || this.modified() == modified) return true
         if (!canSetModified) return false
         context.contentResolver.openFileDescriptor(uri, "rw")!!.use { descriptor ->
@@ -164,7 +165,8 @@ class OfflineCache(private val context: Context) {
     }
 
     @Synchronized fun adopt(document: Document, uri: Uri, hash: String) {
-        files.put(document.id, JSONObject().put("uri", uri.toString()).put("path", document.path).put("hash", hash))
+        files.put(document.id, JSONObject().put("uri", uri.toString()).put("path", document.path).put("hash", hash)
+            .put("modified", CachedContent(context, uri).modified()))
         save()
         val privateFile = File(privateDirectory, document.id)
         if (privateFile.exists()) {
@@ -218,13 +220,14 @@ class OfflineCache(private val context: Context) {
             if (existing != null) save()
         } else {
             check(entry.getString("path") == document.path) { "Offline filename needs to be updated" }
-            if (!entry.has("writing") && entry.has("hash")) check(sha256(content(document.id)) == entry.getString("hash")) {
+            if (!entry.has("writing") && entry.has("hash")) check(!changed(document.id, document.localModified)) {
                 "Offline file changed during synchronization; retry to keep the edit"
             }
         }
         if (!entry.has("writing") && entry.optString("hash") == hash) {
             val cached = content(document.id)
             if (cached.canSetModified) check(cached.repairModified(modified, hash)) { "Offline file changed while preserving its date" }
+            entry.put("modified", cached.modified()); save()
             recovery.delete(); return
         }
         // Preserve the complete private staging file until the shared write and its checksum are committed.
@@ -240,11 +243,11 @@ class OfflineCache(private val context: Context) {
         check(sha256(CachedContent(context, Uri.parse(entry.getString("uri")))) == hash) { "Cannot verify shared offline file" }
         val cached = CachedContent(context, Uri.parse(entry.getString("uri")))
         if (cached.canSetModified) check(cached.repairModified(modified, hash)) { "Offline file changed while preserving its date" }
-        entry.put("hash", hash).remove("writing"); save()
+        entry.put("hash", hash).put("modified", cached.modified()).remove("writing"); save()
         recovery.delete()
     }
 
-    @Synchronized fun changed(id: String): Boolean {
+    @Synchronized fun changed(id: String, expectedModified: Long? = null): Boolean {
         val entry = files.optJSONObject(id) ?: return false
         val privateFile = File(privateDirectory, id)
         if (entry.has("writing")) {
@@ -253,14 +256,19 @@ class OfflineCache(private val context: Context) {
             check(sha256(CachedContent(context, Uri.parse(entry.getString("uri")))) == entry.getString("writing")) {
                 "Interrupted offline write needs its private copy"
             }
-            entry.put("hash", entry.getString("writing")).remove("writing"); save()
+            entry.put("hash", entry.getString("writing")).put("modified", content(id).modified()).remove("writing"); save()
         }
         if (!content(id).exists()) { files.remove(id); save(); return false }
-        return sha256(content(id)) != entry.optString("hash")
+        val cached = content(id)
+        val modified = cached.modified()
+        val previous = entry.optLong("modified", expectedModified ?: modified)
+        if (!entry.has("modified")) { entry.put("modified", previous); save() }
+        return sha256(cached) != entry.optString("hash") ||
+            previous >= 0 && modified > 0 && previous / 1000 != modified / 1000
     }
 
     @Synchronized fun accept(id: String, hash: String) {
-        files.getJSONObject(id).put("hash", hash); save()
+        files.getJSONObject(id).put("hash", hash).put("modified", content(id).modified()); save()
     }
 
     @Synchronized fun rename(document: Document) {

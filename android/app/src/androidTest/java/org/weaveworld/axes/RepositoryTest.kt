@@ -44,6 +44,7 @@ class RepositoryTest {
     @Volatile private var failedPath: String? = null
     @Volatile private var shortBody = false
     @Volatile private var deferred = false
+    @Volatile private var dropPutResponse = false
 
     @Before fun start() = runBlocking(Dispatchers.IO) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
@@ -84,7 +85,10 @@ class RepositoryTest {
                                 modified[path] = java.time.ZonedDateTime.parse(it, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
                                     .toInstant().toEpochMilli()
                             }
-                            MockResponse().setResponseCode(201).setHeader("ETag", etag)
+                            if (dropPutResponse) {
+                                dropPutResponse = false
+                                MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                            } else MockResponse().setResponseCode(201).setHeader("ETag", etag)
                         }
                     }
                     "DELETE" -> if (current == null) MockResponse().setResponseCode(404)
@@ -312,7 +316,7 @@ class RepositoryTest {
         assertTrue(database.dao().documentOperations(id).isEmpty())
     }
 
-    @Test fun cleanCacheDatesAreRepairedButDifferentContentsAreUntouched() = runBlocking(Dispatchers.IO) {
+    @Test fun localDateEditsUploadWhileServerTouchesApplyAndDifferentContentsAreUntouched() = runBlocking(Dispatchers.IO) {
         val date = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
         files["dated.txt"] = "server bytes" to "\"base\""
         modified["dated.txt"] = date
@@ -320,12 +324,15 @@ class RepositoryTest {
         val id = database.dao().documentAt(connectionId, "dated.txt")!!.id
         assertEquals(date, repository.cachedFile(id).modified())
         val file = File(context.filesDir, "content/$id")
-        file.setLastModified(System.currentTimeMillis())
+        val earlier = date - 86400000
+        file.setLastModified(earlier)
         assertTrue(repository.sync())
-        assertEquals(date, file.lastModified())
+        assertEquals(earlier, file.lastModified())
+        assertEquals(earlier, modified["dated.txt"])
         modified["dated.txt"] = date + 86400000
         assertTrue(repository.sync())
         assertEquals(date + 86400000, file.lastModified())
+        requests.clear()
         file.writeText("different local bytes")
         val edited = date + 172800000
         file.setLastModified(edited)
@@ -334,6 +341,83 @@ class RepositoryTest {
         assertEquals("different local bytes", file.readText())
         assertEquals("server bytes", files["dated.txt"]!!.first)
         assertFalse(requests.any { it.startsWith("PUT ") })
+    }
+
+    @Test fun earlierDateOnlyUploadSurvivesDatabaseAndRepositoryRestart() = runBlocking(Dispatchers.IO) {
+        val original = java.time.Instant.parse("2024-01-02T03:04:05Z").toEpochMilli()
+        val earlier = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        files["dated.txt"] = "identical bytes" to "\"base\""
+        modified["dated.txt"] = original
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "dated.txt")!!.id
+        repository.cachedFile(id)
+        database.dao().put(database.dao().document(id)!!.copy(localModified = null))
+        File(context.filesDir, "content/$id").setLastModified(earlier)
+        rejectUploads = true
+        assertFalse(repository.sync())
+        val pending = database.dao().documentOperations(id).single()
+        val snapshot = File(context.filesDir, "pending/${pending.payload}")
+        assertEquals(earlier, snapshot.lastModified())
+        database.close()
+        database = Room.databaseBuilder(context, AxesDatabase::class.java, File(context.filesDir, "test.db").absolutePath).build()
+        repository = Repository(context, database, CredentialVault(context))
+        assertEquals(pending, database.dao().documentOperations(id).single())
+        rejectUploads = false
+        assertTrue(repository.sync())
+        assertEquals(earlier, modified["dated.txt"])
+        assertEquals("identical bytes", files["dated.txt"]!!.first)
+        assertTrue(database.dao().documentOperations(id).isEmpty())
+        requests.clear()
+        assertTrue(repository.sync())
+        assertFalse(requests.any { it.startsWith("PUT ") })
+        val later = java.time.Instant.parse("2035-02-03T04:05:06Z").toEpochMilli()
+        File(context.filesDir, "content/$id").setLastModified(later)
+        assertTrue(repository.sync())
+        assertEquals(later, modified["dated.txt"])
+        requests.clear()
+        assertTrue(repository.sync())
+        assertFalse(requests.any { it.startsWith("PUT ") })
+    }
+
+    @Test fun editorDateOnlySaveUploadsAndConditionalRetryKeepsDesiredDate() = runBlocking(Dispatchers.IO) {
+        val original = java.time.Instant.parse("2024-01-02T03:04:05Z").toEpochMilli()
+        val earlier = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        files["dated.txt"] = "identical bytes" to "\"base\""
+        modified["dated.txt"] = original
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "dated.txt")!!.id
+        val lease = repository.beginEdit(id, false)
+        lease.file.setLastModified(earlier)
+        repository.finishEdit(lease)
+        assertEquals(1, database.dao().documentOperations(id).size)
+        files["dated.txt"] = "identical bytes" to "\"server-touch\""
+        modified["dated.txt"] = original + 86400000
+        assertTrue(repository.sync())
+        assertEquals(earlier, modified["dated.txt"])
+        assertEquals(earlier, repository.cachedFile(id).modified())
+        assertTrue(database.dao().documentOperations(id).isEmpty())
+        assertEquals(1, database.dao().documents(connectionId).size)
+    }
+
+    @Test fun dateOnlyLostResponseIsReconciledAfterRestart() = runBlocking(Dispatchers.IO) {
+        val original = java.time.Instant.parse("2024-01-02T03:04:05Z").toEpochMilli()
+        val earlier = java.time.Instant.parse("2001-02-03T04:05:06Z").toEpochMilli()
+        files["dated.txt"] = "identical bytes" to "\"base\""
+        modified["dated.txt"] = original
+        repository.refresh(connectionId, "")
+        val id = database.dao().documentAt(connectionId, "dated.txt")!!.id
+        repository.cachedFile(id)
+        File(context.filesDir, "content/$id").setLastModified(earlier)
+        dropPutResponse = true
+        failDownloads = true
+        assertFalse(repository.sync())
+        assertEquals(earlier, modified["dated.txt"])
+        repository = Repository(context, database, CredentialVault(context))
+        failDownloads = false
+        assertTrue(repository.sync())
+        assertEquals(earlier, modified["dated.txt"])
+        assertTrue(database.dao().documentOperations(id).isEmpty())
+        assertEquals(1, database.dao().documents(connectionId).size)
     }
 
     @Test fun readAfterDiscard() = runBlocking(Dispatchers.IO) {

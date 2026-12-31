@@ -50,12 +50,24 @@ try
     {
         if ((await remote.ListAsync(new Regex("^$"), default)).Entries["local.txt"].Modified != originalDate)
             throw new Exception("The server did not retain the upload's Last-Modified date.");
-        File.SetLastWriteTimeUtc(Path.Combine(local, "local.txt"), DateTime.UtcNow);
+        var earlier = originalDate.AddYears(-1);
+        File.SetLastWriteTimeUtc(Path.Combine(local, "local.txt"), earlier.UtcDateTime);
+        engine.Dispose();
+        engine = null;
+        using (var offline = new HttpClient(new OfflineHandler()))
+        using (var interrupted = new SyncEngine(local, new WebDavClient(offline, endpoint)))
+        {
+            try { await interrupted.SyncOnceAsync(); } catch (HttpRequestException) { }
+            if (interrupted.State.ReadPending()["local.txt"].Modified != earlier.ToUnixTimeSeconds())
+                throw new Exception("A date-only edit was not persisted while offline.");
+        }
+        engine = new SyncEngine(local, remote);
         result = await engine.SyncOnceAsync();
-        if (result != new SyncResult(0, 0, 0, 0, 0) ||
-            File.GetLastWriteTimeUtc(Path.Combine(local, "local.txt")) != originalDate.UtcDateTime)
-            throw new Exception("An identical local file's date was not repaired without a content transfer.");
-        checks.Add("upload date retained by server and matching local date safely repaired");
+        if (result.Uploaded != 1 || result.Failed != 0 ||
+            File.GetLastWriteTimeUtc(Path.Combine(local, "local.txt")) != earlier.UtcDateTime ||
+            (await remote.ListAsync(new Regex("^$"), default)).Entries["local.txt"].Modified != earlier)
+            throw new Exception("An earlier date-only upload did not recover after an offline restart.");
+        checks.Add("earlier date-only uploads survive an offline restart and preserve their date");
     }
 
     var supportsSync = transport.Reports > 0;

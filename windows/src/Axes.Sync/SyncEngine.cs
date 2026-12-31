@@ -141,7 +141,7 @@ public sealed class SyncEngine : IDisposable
             Marshal.SizeOf<FileIdInfo>()) ? $"{info.Volume:X}:{info.Id:N}" : null;
     }
 
-    private async Task<(string Hash, string? Payload, FileStream? Source)> StageUploadAsync(string path,
+    private async Task<(string Hash, string? Payload, FileStream? Source, long Modified)> StageUploadAsync(string path,
         CancellationToken cancellationToken)
     {
         var payload = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".upload");
@@ -167,8 +167,9 @@ public sealed class SyncEngine : IDisposable
                 ProgressChanged?.Invoke($"Checking upload source: {path}");
                 var sourceHash = Convert.ToHexString(await SHA256.HashDataAsync(source, cancellationToken));
                 source.Position = 0;
-                State.Queue(path, "Upload", sourceHash);
-                return (sourceHash, null, source);
+                var modified = new DateTimeOffset(File.GetLastWriteTimeUtc(source.SafeFileHandle)).ToUnixTimeSeconds();
+                State.Queue(path, "Upload", sourceHash, modified: modified);
+                return (sourceHash, null, source, modified);
             }
             using (disk)
             {
@@ -181,9 +182,10 @@ public sealed class SyncEngine : IDisposable
             await source.DisposeAsync();
             await using var staged = File.OpenRead(payload);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(staged, cancellationToken));
+            var stagedModified = new DateTimeOffset(File.GetLastWriteTimeUtc(staged.SafeFileHandle)).ToUnixTimeSeconds();
             complete = true;
-            State.Queue(path, "Upload", hash, payload);
-            return (hash, payload, null);
+            State.Queue(path, "Upload", hash, payload, stagedModified);
+            return (hash, payload, null, stagedModified);
         }
         catch
         {
@@ -211,13 +213,18 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
-    private async Task RepairModifiedAsync(string path, string hash, DateTimeOffset? modified,
-        CancellationToken cancellationToken)
+    private async Task<long?> RepairModifiedAsync(string path, string hash, DateTimeOffset? modified,
+        CancellationToken cancellationToken, long? expectedModified)
     {
         var filename = GetLocalPath(path);
-        if (modified is null || hash.StartsWith("cloud:", StringComparison.Ordinal) ||
-            File.GetLastWriteTimeUtc(filename) == modified.Value.UtcDateTime || cloud?.Inspect(filename).IsPartial == true)
-            return;
+        if (modified is null || hash.StartsWith("cloud:", StringComparison.Ordinal) || cloud?.Inspect(filename).IsPartial == true)
+            return expectedModified;
+        var observed = new DateTimeOffset(File.GetLastWriteTimeUtc(filename)).ToUnixTimeSeconds();
+        // A date edit made after scanning/staging is another local revision, even if its bytes are identical.
+        if (expectedModified is not null && observed != expectedModified)
+            return expectedModified;
+        if (File.GetLastWriteTimeUtc(filename) == modified.Value.UtcDateTime)
+            return observed;
         // Keep the verified file open against writes and replacement until its metadata has been updated.
         using var handle = OperatingSystem.IsWindows()
             ? CreateFileW(filename.StartsWith(@"\\?\", StringComparison.Ordinal) ? filename :
@@ -228,9 +235,11 @@ public sealed class SyncEngine : IDisposable
         if (handle.IsInvalid)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         await using var source = new FileStream(handle, FileAccess.Read);
-        if (Convert.ToHexString(await SHA256.HashDataAsync(source, cancellationToken)) != hash)
-            return; // A newer local edit keeps its own date and will synchronize on the next pass.
+        if (Convert.ToHexString(await SHA256.HashDataAsync(source, cancellationToken)) != hash ||
+            new DateTimeOffset(File.GetLastWriteTimeUtc(handle)).ToUnixTimeSeconds() != observed)
+            return expectedModified;
         File.SetLastWriteTimeUtc(handle, modified.Value.UtcDateTime);
+        return modified.Value.ToUnixTimeSeconds();
     }
 
     public async Task<SyncResult> SyncOnceAsync(CancellationToken cancellationToken = default,
@@ -270,6 +279,7 @@ public sealed class SyncEngine : IDisposable
             var pending = State.ReadPending();
             var blocked = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             var local = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var localModified = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var localDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var folders = new Stack<string>();
             folders.Push(LocalFolder);
@@ -299,6 +309,7 @@ public sealed class SyncEngine : IDisposable
                     {
                         if (cloudInfo.IsPinned && cloudInfo.IsPartial)
                             cloud!.KeepLocal(filename);
+                        localModified[path] = new DateTimeOffset(File.GetLastWriteTimeUtc(filename)).ToUnixTimeSeconds();
                         if (cloudInfo.IsPlaceholder && cloudInfo.IsInSync && files.TryGetValue(path, out var baseline))
                         {
                             local.Add(path, baseline.Hash);
@@ -332,7 +343,8 @@ public sealed class SyncEngine : IDisposable
             // Compare against the committed baseline before scheduling any DAV requests for those events.
             var idle = blocked.Count == 0 && !pending.Keys.Any(Included) &&
                 localDirectories.SetEquals(directories.Where(p => Included(p) && !excluded.IsMatch(p))) &&
-                local.All(p => files.GetValueOrDefault(p.Key)?.Hash == p.Value) &&
+                local.All(p => files.GetValueOrDefault(p.Key) is { } file && file.Hash == p.Value &&
+                    (file.Modified is null || file.Modified == localModified[p.Key])) &&
                 !files.Keys.Any(p => Included(p) && !excluded.IsMatch(p) && !local.ContainsKey(p));
             if (idle && changes is not null)
                 return new SyncResult(0, 0, 0, 0, 0);
@@ -346,6 +358,8 @@ public sealed class SyncEngine : IDisposable
                 ProgressChanged?.Invoke($"Checking local changes: {path}");
                 var previous = files.GetValueOrDefault(path);
                 var change = pending.GetValueOrDefault(path);
+                var dateChanged = previous?.Modified is not null && localModified.TryGetValue(path, out var date) &&
+                    previous.Modified != date;
                 if (local.GetValueOrDefault(path) == UnhashedLocal)
                 {
                     // Preserve existing retry hashes and payloads until this file's worker reads its current bytes.
@@ -357,22 +371,23 @@ public sealed class SyncEngine : IDisposable
                 {
                     // A lost PUT response can leave the staged version on the server without a baseline.
                     if (change?.Kind is "Uploading" or "DeleteRemote")
-                        State.Queue(path, "DeleteRemote", change.Hash, change.Payload);
+                        State.Queue(path, "DeleteRemote", change.Hash, change.Payload, change.Modified);
                     else if (previous is not null)
                         State.Queue(path, "DeleteRemote", payload: change?.Payload);
                 }
-                else if (change is { Kind: "Uploading" or "DeleteRemote", Hash: not null } && change.Hash != hash)
+                else if (change is { Kind: "Uploading" or "DeleteRemote", Hash: not null } &&
+                    (change.Hash != hash || change.Modified is not null && change.Modified != localModified[path]))
                     continue; // Verify the previous PUT before replacing its snapshot, including a local undo.
-                else if (hash != previous?.Hash && (change?.Kind is not ("Upload" or "Uploading") || change.Hash != hash ||
+                else if ((hash != previous?.Hash || dateChanged) && (change?.Kind is not ("Upload" or "Uploading") || change.Hash != hash ||
                     change.Payload is null || !File.Exists(change.Payload)))
                 {
                     // Queue intent durably; create the immutable copy only when this file starts transferring.
                     if (change?.Payload is null)
-                        State.Queue(path, "Upload", hash);
+                        State.Queue(path, "Upload", hash, modified: localModified[path]);
                 }
-                else if (hash == previous?.Hash && change?.Kind is "Upload" or "Uploading" or "DeleteRemote")
+                else if (hash == previous?.Hash && !dateChanged && change?.Kind is "Upload" or "Uploading" or "DeleteRemote")
                 {
-                    State.Complete(path, previous.Hash, previous.ETag, LocalFileId(path));
+                    State.Complete(path, previous.Hash, previous.ETag, LocalFileId(path), localModified[path]);
                     RetireSnapshot(path, change, previous.Hash);
                 }
             }
@@ -525,6 +540,9 @@ public sealed class SyncEngine : IDisposable
                 var change = pending.GetValueOrDefault(path);
                 var verifyDeletion = localHash is null && change is { Kind: "DeleteRemote", Hash: not null };
                 var localChanged = localHash != previous?.Hash || verifyDeletion;
+                long? observedModified = localModified.TryGetValue(path, out var stamp) ? stamp : null;
+                var dateChanged = previous?.Modified is not null && observedModified is not null &&
+                    previous.Modified != observedModified;
                 var remoteChanged = previous is null ? entry is not null : entry is null || entry.ETag != previous.ETag;
                 var temporary = Path.Combine(StateDirectory, "transfers", Guid.NewGuid() + ".download");
                 DownloadedFile? content = null;
@@ -539,7 +557,8 @@ public sealed class SyncEngine : IDisposable
                         localHash = Convert.ToHexString(await SHA256.HashDataAsync(current, transferToken));
                     }
                     // Hold a failed content check until explicit retry or a local edit, avoiding repeated conflict copies.
-                    if (change is { Kind: "VerificationFailed" } && localHash == change.Hash && !retryVerification)
+                    if (change is { Kind: "VerificationFailed" } && localHash == change.Hash && !retryVerification &&
+                        (change.Modified is null || change.Modified == observedModified))
                     {
                         blocked.TryAdd(path, 0);
                         Interlocked.Increment(ref failed);
@@ -547,8 +566,14 @@ public sealed class SyncEngine : IDisposable
                         return;
                     }
                     var cloudInfo = cloud?.Inspect(GetLocalPath(path)) ?? default;
+                    if (dateChanged && !cloudInfo.IsPartial && localHash?.StartsWith("cloud:", StringComparison.Ordinal) == true)
+                    {
+                        await using var cached = File.OpenRead(GetLocalPath(path));
+                        localHash = Convert.ToHexString(await SHA256.HashDataAsync(cached, transferToken));
+                        previous = previous! with { Hash = localHash };
+                    }
                     if (localHash is not null && change is { Kind: "Uploading" or "DeleteRemote", Hash: not null } &&
-                        localHash != change.Hash)
+                        (localHash != change.Hash || change.Modified is not null && observedModified != change.Modified))
                     {
                         if (entry is not null)
                         {
@@ -557,7 +582,7 @@ public sealed class SyncEngine : IDisposable
                             if (content.Hash == change.Hash)
                             {
                                 // The server accepted our earlier PUT. The current local revision supersedes it.
-                                State.Complete(path, content.Hash, content.ETag, LocalFileId(path));
+                                State.Complete(path, content.Hash, content.ETag, LocalFileId(path), change.Modified);
                                 localChanged = true;
                                 remoteChanged = false;
                             }
@@ -570,15 +595,18 @@ public sealed class SyncEngine : IDisposable
                                 RetireSnapshot(path, change, content?.Hash ?? previous?.Hash);
                             var staged = await StageUploadAsync(path, transferToken);
                             directSource = staged.Source;
-                            change = change with { Hash = localHash = staged.Hash, Payload = staged.Payload };
+                            change = change with { Hash = localHash = staged.Hash, Payload = staged.Payload,
+                                Modified = staged.Modified };
                         }
                     }
-                    if (entry is not null && remoteChanged && !localChanged && cloud is not null)
+                    if (entry is not null && remoteChanged && !localChanged && cloud is not null &&
+                        (!dateChanged || cloudInfo.IsPartial))
                     {
-                        State.Queue(path, "Download", localHash, change?.Payload);
+                        State.Queue(path, "Download", localHash, change?.Payload, change?.Modified);
                         if (cloud.Publish(remotePath, entry))
                         {
-                            State.Complete(path, "cloud:" + entry.ETag, entry.ETag, LocalFileId(path));
+                            State.Complete(path, "cloud:" + entry.ETag, entry.ETag, LocalFileId(path),
+                                new DateTimeOffset(File.GetLastWriteTimeUtc(GetLocalPath(path))).ToUnixTimeSeconds());
                             if (change?.Payload is not null)
                                 RetireSnapshot(path, change, previous?.Hash);
                             log?.Invoke($"Available on demand: {path}");
@@ -594,26 +622,32 @@ public sealed class SyncEngine : IDisposable
                     }
                     else if (content is null && entry is not null && (entry.ETag is null ||
                         entry.ETag.StartsWith("W/", StringComparison.Ordinal) ||
-                        remoteChanged && localHash is not null && localChanged && previous is not null))
+                        remoteChanged && localHash is not null && (localChanged || dateChanged) && previous is not null))
                     {
                         // A remote touch can change a strong ETag without changing the synchronized bytes.
-                        State.Queue(path, localChanged ? "Reconcile" : "Download", localHash, change?.Payload);
+                        State.Queue(path, localChanged || dateChanged ? "Reconcile" : "Download", localHash,
+                            change?.Payload, change?.Modified);
                         content = await remote.DownloadAsync(remotePath, temporary, entry.ETag, transferToken,
                             expectedLength: entry.Length);
                         remoteChanged = content.Hash != previous?.Hash;
                     }
-                    if (!localChanged && !remoteChanged)
+                    if (dateChanged && !localChanged && entry is not null && entry.Modified?.ToUnixTimeSeconds() == observedModified &&
+                        (content?.Hash == localHash || !remoteChanged && entry.ETag is not null &&
+                            !entry.ETag.StartsWith("W/", StringComparison.Ordinal)))
+                        dateChanged = false; // A lost response may have already committed this timestamp.
+                    if (!localChanged && !remoteChanged && !dateChanged)
                     {
                         if (entry is not null)
                         {
-                            await RepairModifiedAsync(path, previous!.Hash, content?.Modified ??
+                            observedModified = await RepairModifiedAsync(path, previous!.Hash, content?.Modified ??
                                 (entry.ETag is not null && !entry.ETag.StartsWith("W/", StringComparison.Ordinal) ? entry.Modified : null),
-                                transferToken);
+                                transferToken, observedModified);
                             cloud?.MarkInSync(remotePath, entry.ETag, previous!.Hash, cloudInfo.IsPinned);
                         }
-                        if (change is not null || content is not null || previous is { FileId: null } && OperatingSystem.IsWindows())
+                        if (change is not null || content is not null || previous is { Modified: null } ||
+                            previous?.Modified != observedModified || previous is { FileId: null } && OperatingSystem.IsWindows())
                             State.Complete(path, previous?.Hash, content?.ETag ?? previous?.ETag,
-                                previous is null ? null : LocalFileId(path));
+                                previous is null ? null : LocalFileId(path), observedModified);
                         if (change?.Payload is not null)
                             RetireSnapshot(path, change, previous?.Hash);
                         return;
@@ -627,7 +661,7 @@ public sealed class SyncEngine : IDisposable
                     }
                     if (entry is not null && remoteChanged)
                     {
-                        State.Queue(path, localChanged ? "Reconcile" : "Download", localHash, change?.Payload);
+                        State.Queue(path, localChanged ? "Reconcile" : "Download", localHash, change?.Payload, change?.Modified);
                         var previousHash = previous?.Hash;
                         if (previousHash?.StartsWith("cloud:", StringComparison.Ordinal) == true &&
                             cloudInfo.IsInSync && !cloudInfo.IsPartial)
@@ -637,6 +671,7 @@ public sealed class SyncEngine : IDisposable
                         }
                         content ??= await remote.DownloadAsync(remotePath, temporary, entry.ETag, transferToken,
                             expectedLength: entry.Length);
+                        var downloadedModified = new DateTimeOffset(File.GetLastWriteTimeUtc(content.Filename)).ToUnixTimeSeconds();
                         if (localHash != content.Hash)
                         {
                             var filename = GetLocalPath(path);
@@ -686,22 +721,24 @@ public sealed class SyncEngine : IDisposable
                             Interlocked.Increment(ref downloaded);
                             log?.Invoke($"Downloaded: {path}");
                         }
-                        await RepairModifiedAsync(path, content.Hash, content.Modified ??
+                        observedModified = await RepairModifiedAsync(path, content.Hash, content.Modified ??
                             (content.ETag == entry.ETag && entry.ETag is not null &&
-                                !entry.ETag.StartsWith("W/", StringComparison.Ordinal) ? entry.Modified : null), transferToken);
-                        State.Complete(path, content.Hash, content.ETag, LocalFileId(path));
+                                !entry.ETag.StartsWith("W/", StringComparison.Ordinal) ? entry.Modified : null), transferToken,
+                            localHash == content.Hash ? observedModified : downloadedModified);
+                        State.Complete(path, content.Hash, content.ETag, LocalFileId(path), observedModified);
                         cloud?.MarkInSync(remotePath, content.ETag, content.Hash, cloudInfo.IsPinned);
                     }
-                    else if (localHash is not null && localChanged)
+                    else if (localHash is not null && (localChanged || dateChanged))
                     {
                         if (directSource is null && (change?.Payload is null || change.Kind == "Reconcile" ||
-                            change.Hash != localHash || !File.Exists(change.Payload)))
+                            change.Hash != localHash || !File.Exists(change.Payload) ||
+                            new DateTimeOffset(File.GetLastWriteTimeUtc(change.Payload)).ToUnixTimeSeconds() != observedModified))
                         {
                             if (change is not null)
                                 RetireSnapshot(path, change, previous?.Hash);
                             var staged = await StageUploadAsync(path, transferToken);
                             directSource = staged.Source;
-                            change = new PendingChange(path, "Upload", localHash = staged.Hash, staged.Payload, 0, null);
+                            change = new PendingChange(path, "Upload", localHash = staged.Hash, staged.Payload, 0, null, staged.Modified);
                         }
                         await using var source = directSource ?? File.OpenRead(change!.Payload!);
                         if (directSource is null &&
@@ -711,7 +748,8 @@ public sealed class SyncEngine : IDisposable
                             throw new IOException("Upload snapshot damaged. Retrying from the local file.");
                         }
                         source.Position = 0;
-                        State.Queue(path, "Uploading", localHash, change!.Payload);
+                        var uploadedModified = new DateTimeOffset(File.GetLastWriteTimeUtc(source.SafeFileHandle)).ToUnixTimeSeconds();
+                        State.Queue(path, "Uploading", localHash, change!.Payload, uploadedModified);
                         UploadedFile uploadedFile;
                         try
                         {
@@ -721,14 +759,14 @@ public sealed class SyncEngine : IDisposable
                         catch (HttpRequestException error) when (error.StatusCode is not null)
                         {
                             // An explicit rejection is not an ambiguous transport failure.
-                            State.Queue(path, "Upload", localHash, change.Payload);
+                            State.Queue(path, "Upload", localHash, change.Payload, uploadedModified);
                             throw;
                         }
                         if (content is not null)
                             File.Delete(temporary);
                         if (uploadedFile.Checksum is not null && uploadedFile.Checksum != localHash)
                         {
-                            State.Queue(path, "VerificationFailed", localHash, change.Payload);
+                            State.Queue(path, "VerificationFailed", localHash, change.Payload, uploadedModified);
                             throw new IOException("Upload verification failed: server checksum differs. Pending bytes are retained; Sync now retries.");
                         }
                         if (verifyUploads && uploadedFile.Checksum is null || uploadedFile.ETag is null ||
@@ -742,14 +780,16 @@ public sealed class SyncEngine : IDisposable
                                 uploadedFile.ETag, uploadedFile.Modified);
                         if (content.Hash != localHash)
                         {
-                            State.Queue(path, "VerificationFailed", localHash, change.Payload);
+                            State.Queue(path, "VerificationFailed", localHash, change.Payload, uploadedModified);
                             throw new IOException("Upload verification failed: server bytes differ. Pending bytes are retained; Sync now retries.");
                         }
                         await source.DisposeAsync();
                         directSource = null;
                         // The confirmed remote version survives a deferred local metadata update.
-                        State.Complete(path, localHash, content.ETag, LocalFileId(path));
-                        await RepairModifiedAsync(path, localHash, content.Modified, transferToken);
+                        State.Complete(path, localHash, content.ETag, LocalFileId(path), uploadedModified);
+                        var repairedModified = await RepairModifiedAsync(path, localHash, content.Modified, transferToken, uploadedModified);
+                        if (repairedModified != uploadedModified)
+                            State.Complete(path, localHash, content.ETag, LocalFileId(path), repairedModified);
                         cloud?.MarkInSync(remotePath, content.ETag, localHash, cloudInfo.IsPinned);
                         Interlocked.Increment(ref uploaded);
                         log?.Invoke($"Uploaded: {path}");

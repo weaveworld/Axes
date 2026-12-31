@@ -22,7 +22,8 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
-data class EditLease(val file: File, val documentId: String, val baseEtag: String?, val baseHash: String?)
+data class EditLease(val file: File, val documentId: String, val baseEtag: String?, val baseHash: String?,
+    val baseModified: Long = 0)
 
 class Repository(private val context: Context, private val db: AxesDatabase, private val vault: CredentialVault) {
     val dao = db.dao()
@@ -107,17 +108,34 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     }
 
     private fun reconcileOffline() {
-        if (offline.root == null) return
         for (connection in dao.connections()) {
-            for (document in dao.documents(connection.id)) {
+            for (stored in dao.documents(connection.id)) {
+                var document = stored
                 if (document.id in transferring || TransferPolicy.ignoredPath.containsMatchIn(document.path)) continue
                 if (document.directory) {
-                    if (document.pinned) offline.folder(connection, document.path)
+                    if (document.pinned && offline.root != null) offline.folder(connection, document.path)
                     continue
                 }
+                val privateFile = File(content, document.id)
+                if (!document.dirty && document.cached && document.localModified == null) {
+                    val cached = offline.content(document.id)
+                    if (cached.exists()) {
+                        val baseline = if (cached.canSetModified && document.modified > 0 && !document.stale &&
+                            document.contentEtag == document.etag) document.modified else cached.modified()
+                        document = document.copy(localModified = baseline)
+                        dao.put(document)
+                    }
+                }
+                if (!document.dirty && document.remote && document.cached && document.localModified != null &&
+                    offline.sharedUri(document.id) == null && privateFile.exists() &&
+                    privateFile.lastModified() / 1000 != document.localModified / 1000 && sha256(privateFile) == document.contentHash) {
+                    stage(document, privateFile, document.contentEtag, document.contentHash, publish = false)
+                    continue
+                }
+                if (offline.root == null) continue
                 if (offline.sharedUri(document.id) != null) {
                     offline.rename(document)
-                    if (offline.changed(document.id)) {
+                    if (offline.changed(document.id, document.localModified)) {
                         require(document.id !in openEditors && dao.documentOperations(document.id).none { !it.kind.startsWith("UPLOAD") }) {
                             "Close the editor or finish the pending operation for ${document.path}"
                         }
@@ -126,7 +144,6 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                             pending?.baseHash ?: document.contentHash)
                     }
                 }
-                val privateFile = File(content, document.id)
                 if (document.pinned && document.dirty && offline.sharedUri(document.id) == null) {
                     val operation = dao.documentOperations(document.id).lastOrNull { it.kind.startsWith("UPLOAD") }
                         ?: error("Pending local content is missing: ${document.path}")
@@ -285,9 +302,15 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     }
 
     private fun ensureCached(id: String, allowStale: Boolean = true): CachedContent {
-        val document = dao.document(id) ?: throw IOException("File no longer exists")
+        var document = dao.document(id) ?: throw IOException("File no longer exists")
         require(!document.directory) { "Select a file" }
         var file = localContent(document)
+        if (!document.dirty && document.cached && document.localModified == null && file.exists()) {
+            val baseline = if (file.canSetModified && document.modified > 0 && !document.stale &&
+                document.contentEtag == document.etag) document.modified else file.modified()
+            document = document.copy(localModified = baseline)
+            dao.put(document)
+        }
         if (document.dirty && (!file.exists() || sha256(file) != document.contentHash)) {
             val operation = dao.documentOperations(id).lastOrNull { it.kind.startsWith("UPLOAD") }
                 ?: throw IOException("Pending local content is missing; synchronization stopped")
@@ -301,10 +324,23 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             file = offline.content(id)
         }
         if (file.exists() && (document.dirty || !document.remote || !document.stale && document.contentEtag == document.etag)) {
+            if (!document.dirty && document.remote && (offline.sharedUri(id) != null && offline.changed(id, document.localModified) ||
+                document.localModified != null && file.modified() / 1000 != document.localModified / 1000 &&
+                    sha256(file) == document.contentHash)) {
+                if (offline.sharedUri(id) != null) queueShared(document, file.uri, document.contentEtag, document.contentHash)
+                else stage(document, File(file.uri.path!!), document.contentEtag, document.contentHash, publish = false)
+                requestSync(context)
+                return localContent(dao.document(id)!!)
+            }
             if (!document.dirty && document.remote && document.contentHash != null && document.etag != null &&
                 !document.etag.startsWith("W/") && file.canSetModified)
-                check(file.repairModified(document.modified, document.contentHash)) { "Cached file changed while repairing its date" }
-            dao.put(document.copy(cached = true, accessed = System.currentTimeMillis()))
+                check(file.repairModified(document.modified, document.contentHash, document.localModified)) {
+                    "Cached file changed while repairing its date"
+                }
+            if (!document.dirty && offline.sharedUri(id) != null && document.contentHash != null)
+                offline.accept(id, document.contentHash)
+            dao.put(document.copy(cached = true, accessed = System.currentTimeMillis(),
+                localModified = if (document.dirty) document.localModified else file.modified()))
             return file
         }
         val connection = dao.connection(document.connectionId) ?: throw IOException("Connection no longer exists")
@@ -323,7 +359,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             file = offline.content(id)
             dao.put(document.copy(cached = true, contentEtag = tag ?: document.etag, etag = tag ?: document.etag,
                 contentHash = sha256(file), size = file.length(), modified = modified,
-                accessed = System.currentTimeMillis(), stale = false, error = null))
+                accessed = System.currentTimeMillis(), stale = false, error = null, localModified = file.modified()))
         } catch (e: Exception) {
             // An existing cached version remains usable while offline, even if metadata is newer.
             if (file.exists() && allowStale) {
@@ -464,10 +500,11 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             val document = dao.document(id)!!
             val file = File(edits, UUID.randomUUID().toString())
             if (truncate) file.writeBytes(ByteArray(0)) else cached.copyTo(file)
-            val lease = EditLease(file, id, document.contentEtag, document.contentHash)
+            val lease = EditLease(file, id, document.contentEtag, document.contentHash, file.lastModified())
             val journal = File(edits, "${file.name}.tmp")
             journal.writeText(JSONObject().put("documentId", id)
-                .put("baseEtag", lease.baseEtag ?: JSONObject.NULL).put("baseHash", lease.baseHash ?: JSONObject.NULL).toString())
+                .put("baseEtag", lease.baseEtag ?: JSONObject.NULL).put("baseHash", lease.baseHash ?: JSONObject.NULL)
+                .put("baseModified", lease.baseModified).toString())
             check(journal.renameTo(File(edits, "${file.name}.json"))) { "Cannot record editor state" }
             openEditors.add(id)
             lease
@@ -495,7 +532,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         val file = lease.file
         if (!file.exists()) return
         val hash = sha256(file)
-        if (hash != lease.baseHash) {
+        if (hash != lease.baseHash || !incomplete && lease.baseModified > 0 && file.lastModified() / 1000 != lease.baseModified / 1000) {
             if (!incomplete) stage(document, file, lease.baseEtag, lease.baseHash)
             else if (file.length() > 0) {
                 // A failed writer may have produced only a prefix. Keep it accessible without replacing the original.
@@ -523,7 +560,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
             val file = File(edits, metadata.nameWithoutExtension)
             if (dao.document(id) != null && id !in openEditors) {
                 val lease = EditLease(file, id, json.optString("baseEtag").takeUnless { it.isEmpty() || it == "null" },
-                    json.optString("baseHash").takeUnless { it.isEmpty() || it == "null" })
+                    json.optString("baseHash").takeUnless { it.isEmpty() || it == "null" }, json.optLong("baseModified", 0))
                 completeEdit(lease, incomplete = metadata.extension != "ready")
                 metadata.delete()
             }
@@ -700,8 +737,21 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                             if (current != null && !current.dirty && current.remote && !current.stale &&
                                 current.contentEtag == current.etag && current.contentHash == document.contentHash) {
                                 val cached = offline.content(current.id)
-                                if (cached.exists() && cached.canSetModified) check(cached.repairModified(current.modified, current.contentHash!!)) {
-                                    "Cached file changed while repairing its date: ${current.path}"
+                                if (cached.exists()) {
+                                    // Compare observed dates before normalizing them; identical bytes can carry a local date edit.
+                                    if (offline.sharedUri(current.id) != null && offline.changed(current.id, current.localModified) ||
+                                        current.localModified != null && cached.modified() / 1000 != current.localModified / 1000 &&
+                                            sha256(cached) == current.contentHash) {
+                                        if (offline.sharedUri(current.id) != null)
+                                            queueShared(current, cached.uri, current.contentEtag, current.contentHash)
+                                        else stage(current, File(cached.uri.path!!), current.contentEtag, current.contentHash, publish = false)
+                                        requestSync(context)
+                                    } else {
+                                        if (cached.canSetModified) check(cached.repairModified(current.modified, current.contentHash!!,
+                                            current.localModified)) { "Cached file changed while repairing its date: ${current.path}" }
+                                        if (offline.sharedUri(current.id) != null) offline.accept(current.id, current.contentHash!!)
+                                        dao.put(current.copy(localModified = cached.modified()))
+                                    }
                                 }
                             }
                         }
@@ -792,8 +842,15 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                         val remoteHash = if (actual == null) null else sha256(remote)
                         when {
                             remoteHash == hash -> {
-                                modified = downloaded!!.modified.takeIf { it > 0 } ?: modified
-                                serverChecksum = hash
+                                if (tag != null && downloaded!!.modified > 0 && downloaded.modified / 1000 != payload.lastModified() / 1000) {
+                                    // Equal content does not acknowledge the desired date after a conditional-write rejection.
+                                    tag = client.upload(operation.path, payload, tag).also {
+                                        serverChecksum = it.checksum; if (it.modified > 0) modified = it.modified
+                                    }.etag
+                                } else {
+                                    modified = downloaded!!.modified.takeIf { it > 0 } ?: modified
+                                    serverChecksum = hash
+                                }
                             }
                             actual == null -> tag = client.upload(operation.path, payload, null).also {
                                 serverChecksum = it.checksum; if (it.modified > 0) modified = it.modified
@@ -856,16 +913,20 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                 currentCoroutineContext().ensureActive()
                 gate.withLock {
                     val current = localContent(document)
-                    if (offline.sharedUri(document.id) != null && current.exists() && sha256(current) != hash) {
+                    if (offline.sharedUri(document.id) != null && current.exists() &&
+                        (sha256(current) != hash || current.modified() / 1000 != payload.lastModified() / 1000)) {
                         // A file manager saved another revision while the immutable upload was in flight.
                         val base = dao.document(document.id)!!.copy(remote = true, dirty = false, etag = tag,
-                            contentEtag = tag, contentHash = hash, stale = false, error = null)
+                            contentEtag = tag, contentHash = hash, modified = modified, localModified = payload.lastModified(),
+                            stale = false, error = null)
                         db.runInTransaction { dao.put(base); dao.removeOperation(operation.id) }
                         queueShared(base, current.uri, tag, hash)
                     } else {
                         if (offline.sharedUri(document.id) != null && current.exists() && sha256(current) == hash) {
+                            if (current.canSetModified) check(current.repairModified(modified, hash, payload.lastModified())) {
+                                "Offline file changed while preserving its date"
+                            }
                             offline.accept(document.id, hash)
-                            if (current.canSetModified) check(current.repairModified(modified, hash)) { "Offline file changed while preserving its date" }
                         } else {
                             val temporary = File(content, "${document.id}.staged")
                             val source = operation.source?.let(Uri::parse)?.takeIf { it.scheme == "file" }?.path?.let(::File)
@@ -877,7 +938,8 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                         }
                         db.runInTransaction {
                             dao.put(dao.document(document.id)!!.copy(remote = true, dirty = false, etag = tag, contentEtag = tag,
-                                contentHash = hash, size = payload.length(), modified = modified, stale = false, error = null))
+                                contentHash = hash, size = payload.length(), modified = modified, stale = false, error = null,
+                                localModified = offline.content(document.id).modified()))
                             dao.removeOperation(operation.id)
                         }
                     }

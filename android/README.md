@@ -30,7 +30,7 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
    durable transfer queue, including a background follow-up pass for newly created conflict copies.
    Missing local files never request server deletion; pinned files download again.
    **Offline → Preserve shared-file dates** offers optional additional Android file access. With it, downloaded
-   files retain their server dates and Axes repairs dates of clean shared copies after verifying their contents.
+   files retain their server dates. Later local date changes are synchronized even when the file's contents match.
    Without it, folder access still permits synchronization and Axes retains remote dates in its metadata;
    Android may assign the current date to physical shared files. The extra access can be revoked in Android Settings.
 5. Sync changes using RFC 6578 `sync-collection`, with token expiry recovery, pagination and a `PROPFIND`
@@ -42,8 +42,11 @@ version; it uses the Axes name and Earth artwork from the Windows app, with an i
    Current cached files remain readable while a network transfer is running.
 7. Upload snapshots retain source modified dates across retries and restarts. PUT sends `Last-Modified` in UTC
    with second precision; the server must support this upload hint to retain it. Downloads use the date returned
-   with their bytes. Clean private cache dates are repaired only against a verified matching version and hash.
-   Unsent edits keep their own dates. Dates already lost on the server cannot be reconstructed.
+   with their bytes. Private caches, shared offline files and editor copies track their observed local dates.
+   A date-only edit, including an earlier date, uses the normal conditional upload and restart recovery path.
+   Dates are compared at second precision. Providers that cannot set dates retain their actual observed date
+   as the local baseline, avoiding repeated uploads. Unsent edits keep their own dates.
+   Dates already lost on the server cannot be reconstructed.
 
 Passwords are encrypted with an Android Keystore key. Credentials, database and private files are excluded
 from backup and device transfer. No development server address or password is included in the APK.
@@ -105,8 +108,9 @@ artifact to exercise a consistent release identity on a disposable emulator.
 Run `./test-upgrade.ps1 -PreviousApk <older-apk> -Serial emulator-5580` on a disposable emulator without Axes data.
 The test seeds the older app, replaces it with the signed release, checks settings, credentials, offline files,
 the sync token and queued bytes, and then resumes the pending upload. It never uninstalls between the two versions.
-The database schema is unchanged in this release. Future Room schema changes require a versioned migration and
-this upgrade test. Do not enable destructive migration or delete the existing database during startup.
+Room schema version 3 adds the observed local date with an additive migration. Existing accounts, cache records,
+pending sources and snapshots are retained. Future schema changes also require this upgrade test.
+Do not enable destructive migration or delete the existing database during startup.
 
 ## Tests
 
