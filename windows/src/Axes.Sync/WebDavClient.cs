@@ -357,6 +357,7 @@ public sealed class WebDavClient
             response.Content.Headers.ContentLength is { } count && count != range.To - range.From + 1)
             throw new HttpRequestException($"Expected a complete download for {path}, got HTTP {(int)response.StatusCode}.",
                 null, response.StatusCode);
+        expectedLength ??= response.Content.Headers.ContentRange?.Length;
         var transfer = new FileTransfer(action, path, expectedLength ?? response.Content.Headers.ContentLength + offset, offset);
         using var disk = Transfers.ReserveDisk(filename, response.Content.Headers.ContentLength ?? Math.Max(0, (expectedLength ?? 0) - offset));
         transfers.TryAdd(transfer, 0);
@@ -369,7 +370,12 @@ public sealed class WebDavClient
             await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
             await transfer.CopyAsync(source, destination, cancellationToken, Transfers);
             if (expectedLength is not null && destination.Length != expectedLength)
+            {
+                // A completed but malformed response cannot extend the trusted checkpoint.
+                destination.SetLength(offset);
+                destination.Flush(true);
                 throw new IOException($"Download length differs from the DAV listing for {path}.");
+            }
             destination.Flush(true);
         }
         finally { transfers.TryRemove(transfer, out _); }
@@ -551,14 +557,21 @@ public sealed class WebDavClient
     {
         if (etag.StartsWith("W/", StringComparison.Ordinal))
             throw new IOException("A strong ETag is required to safely rename a remote file.");
-        using var request = new HttpRequestMessage(new HttpMethod("MOVE"),
-            new Uri(Root, string.Join('/', source.Split('/').Select(Uri.EscapeDataString))));
-        request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
-        request.Headers.Add("Destination", new Uri(Root,
-            string.Join('/', destination.Split('/').Select(Uri.EscapeDataString))).AbsoluteUri);
-        request.Headers.Add("Overwrite", "F");
-        using var response = await SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        var target = new Uri(Root, string.Join('/', destination.Split('/').Select(Uri.EscapeDataString)));
+        // Some reverse proxies reject their public origin in Destination; the relative form stays on this server.
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod("MOVE"),
+                new Uri(Root, string.Join('/', source.Split('/').Select(Uri.EscapeDataString))));
+            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(etag));
+            request.Headers.Add("Destination", attempt == 0 ? target.AbsoluteUri : target.PathAndQuery);
+            request.Headers.Add("Overwrite", "F");
+            using var response = await SendAsync(request, cancellationToken);
+            if (response.StatusCode == HttpStatusCode.BadGateway && attempt == 0)
+                continue;
+            response.EnsureSuccessStatusCode();
+            return;
+        }
     }
 
     public async Task DeleteAsync(string path, string? etag, CancellationToken cancellationToken)

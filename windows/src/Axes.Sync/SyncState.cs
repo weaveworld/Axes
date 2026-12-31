@@ -376,6 +376,11 @@ public sealed partial class SyncState : IDisposable
             command.ExecuteNonQuery();
             command.CommandText = "DELETE FROM retry_state WHERE path = $path; DELETE FROM deletion_review WHERE path = $path;";
             command.ExecuteNonQuery();
+            if (hash is null)
+            {
+                command.CommandText = "DELETE FROM local_observations WHERE path = $path;";
+                command.ExecuteNonQuery();
+            }
             transaction.Commit();
             PendingChanged?.Invoke(path, false);
         }

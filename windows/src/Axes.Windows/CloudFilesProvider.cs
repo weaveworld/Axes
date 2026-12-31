@@ -27,6 +27,8 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
     private readonly CF_CALLBACK_REGISTRATION[] callbacks;
     private readonly ConcurrentDictionary<(CF_TRANSFER_KEY, CF_REQUEST_KEY), CancellationTokenSource> active = new();
     private readonly ConcurrentDictionary<long, Task> transfers = new();
+    // Stripes bound memory while duplicate callbacks for one file share a single download checkpoint.
+    private readonly SemaphoreSlim[] hydrationLocks = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private long transferSequence;
     private CF_CONNECTION_KEY connection;
     private bool connected;
@@ -443,15 +445,22 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
         var task = Task.Run(async () =>
         {
             string? staging = null;
+            var hydrationLock = hydrationLocks[StringComparer.OrdinalIgnoreCase.GetHashCode(identity.Path) & 31];
+            var locked = false;
+            var completed = false;
             try
             {
+                await hydrationLock.WaitAsync(cancellation.Token);
+                locked = true;
                 var stateDirectory = Path.Combine(root, ".axes-sync");
                 SyncState.CheckStorage(stateDirectory);
                 var folder = Directory.CreateDirectory(Path.Combine(stateDirectory, "cloud"));
-                staging = Path.Combine(folder.FullName, Guid.NewGuid() + ".download");
+                staging = Path.Combine(folder.FullName,
+                    Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity.Path.ToUpperInvariant()))) + ".part");
                 using var slot = await remote.Transfers.EnterAsync(cancellation.Token);
                 using var hydration = remote.Transfers.ReserveDisk(staging, fileSize);
-                var downloaded = await remote.DownloadAsync(identity.Path, staging, identity.ETag, cancellation.Token);
+                var downloaded = await remote.DownloadAsync(identity.Path, staging, identity.ETag, cancellation.Token,
+                    expectedLength: fileSize, resume: true);
                 if (new FileInfo(staging).Length != fileSize || downloaded.ETag is not null &&
                     identity.ETag is not null && downloaded.ETag != identity.ETag)
                     throw new IOException(
@@ -480,6 +489,7 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
                 }
                 finally { Marshal.FreeHGlobal(memory); }
                 log?.Invoke($"Downloaded on opening: {identity.Path}");
+                completed = true;
             }
             catch (Exception error)
             {
@@ -494,10 +504,20 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
             }
             finally
             {
-                if (staging is not null)
-                    File.Delete(staging);
-                active.TryRemove(key, out _);
-                cancellation.Dispose();
+                try
+                {
+                    if (completed && staging is not null)
+                    {
+                        File.Delete(staging);
+                        File.Delete(staging + ".resume");
+                    }
+                }
+                finally
+                {
+                    if (locked) hydrationLock.Release();
+                    active.TryRemove(key, out _);
+                    cancellation.Dispose();
+                }
             }
         });
         transfers[sequence] = task;

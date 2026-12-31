@@ -272,6 +272,32 @@ try
     checks.Add("updated and restarted placeholders hydrate the correct version");
     Console.WriteLine("PASS: " + checks[^1]);
 
+    var resumeBytes = new string('r', 200_000);
+    using (var response = await http.PutAsync(new Uri(endpoint, "resume-native.txt"), new StringContent(resumeBytes)))
+        response.EnsureSuccessStatusCode();
+    await engine.SyncOnceAsync();
+    transport.BreakDownloads = true;
+    try
+    {
+        await Task.Run(() => File.ReadAllText(Path.Combine(root, "resume-native.txt"))).WaitAsync(TimeSpan.FromSeconds(15));
+        throw new Exception("A broken hydration unexpectedly succeeded.");
+    }
+    catch (IOException) { }
+    engine.Dispose();
+    provider.Dispose();
+    if (!Directory.GetFiles(Path.Combine(root, ".axes-sync", "cloud"), "*.part").Any(p => new FileInfo(p).Length > 0))
+        throw new Exception("Interrupted hydration did not retain its checkpoint.");
+    transport.BreakDownloads = false;
+    var rangesBefore = transport.RangeRequests.Count;
+    provider = new CloudFilesProvider(root, remote, profileId, "Windows integration test", Console.WriteLine);
+    engine = new SyncEngine(root, remote, log: Console.WriteLine, cloud: provider);
+    await provider.ConnectAsync();
+    if (await Task.Run(() => File.ReadAllText(Path.Combine(root, "resume-native.txt"))).WaitAsync(TimeSpan.FromSeconds(15)) != resumeBytes ||
+        transport.RangeRequests.Count <= rangesBefore)
+        throw new Exception("Hydration did not resume correctly after reconnect.");
+    checks.Add("Explorer hydration resumes its verified HTTP checkpoint after reconnect");
+    Console.WriteLine("PASS: " + checks[^1]);
+
     provider.FreeSpace(filename);
     using (var response = await http.DeleteAsync(new Uri(endpoint, "on-demand.txt")))
         response.EnsureSuccessStatusCode();
@@ -542,6 +568,8 @@ internal sealed class CountingHandler(HttpMessageHandler inner) : DelegatingHand
     private int gets;
     public int Gets => Volatile.Read(ref gets);
     public bool BlockGets { get; set; }
+    public bool BreakDownloads { get; set; }
+    public System.Collections.Concurrent.ConcurrentQueue<string> RangeRequests { get; } = new();
     public Action<HttpRequestMessage>? AfterPut { get; set; }
     public TaskCompletionSource GetStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -549,6 +577,7 @@ internal sealed class CountingHandler(HttpMessageHandler inner) : DelegatingHand
         if (request.Method == HttpMethod.Get)
         {
             Interlocked.Increment(ref gets);
+            if (request.Headers.Range is not null) RangeRequests.Enqueue(request.Headers.Range.ToString());
             if (BlockGets)
             {
                 GetStarted.TrySetResult();
@@ -556,8 +585,39 @@ internal sealed class CountingHandler(HttpMessageHandler inner) : DelegatingHand
             }
         }
         var response = await base.SendAsync(request, token);
+        if (BreakDownloads && request.Method == HttpMethod.Get)
+        {
+            var original = response.Content;
+            var bytes = await original.ReadAsByteArrayAsync(token);
+            var modified = original.Headers.LastModified;
+            original.Dispose();
+            response.Content = new StreamContent(new InterruptedReadStream(bytes));
+            response.Content.Headers.ContentLength = bytes.Length;
+            response.Content.Headers.LastModified = modified;
+        }
         if (request.Method == HttpMethod.Put)
             AfterPut?.Invoke(request);
         return response;
     }
+}
+
+internal sealed class InterruptedReadStream(byte[] bytes) : Stream
+{
+    private readonly MemoryStream source = new(bytes);
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => source.Length;
+    public override long Position { get => source.Position; set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+    {
+        if (source.Position >= 32768) throw new IOException("Simulated connection loss after a partial body");
+        return await source.ReadAsync(buffer[..(int)Math.Min(buffer.Length, 32768 - source.Position)], token);
+    }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    protected override void Dispose(bool disposing) { if (disposing) source.Dispose(); base.Dispose(disposing); }
 }

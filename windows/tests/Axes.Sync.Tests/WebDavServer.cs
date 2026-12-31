@@ -27,6 +27,7 @@ internal sealed class WebDavServer : IAsyncDisposable
     public bool IgnoreRanges { get; set; }
     public bool SupportsMove { get; set; } = true;
     public bool DropMoveResponse { get; set; }
+    public bool RejectAbsoluteMoveDestination { get; set; }
     public bool SupportsLocks { get; set; } = true;
     public Action<string>? BeforeLock { get; set; }
     private readonly ConcurrentDictionary<string, string> locks = new();
@@ -45,6 +46,7 @@ internal sealed class WebDavServer : IAsyncDisposable
     public bool DropPutResponse { get; set; }
     public bool PartialDownload { get; set; }
     public bool TruncateDownload { get; set; }
+    public Func<Task>? AfterPartialDownload { get; set; }
     public bool ShortBody { get; set; }
     public bool OmitGetETag { get; set; }
     public bool OmitETags { get; set; }
@@ -303,7 +305,10 @@ internal sealed class WebDavServer : IAsyncDisposable
             if (method == "MOVE")
             {
                 if (!SupportsMove) { context.Response.StatusCode = 405; return; }
-                var target = Uri.UnescapeDataString(new Uri(context.Request.Headers["Destination"].ToString()).AbsolutePath[5..]);
+                var destination = context.Request.Headers["Destination"].ToString();
+                if (RejectAbsoluteMoveDestination && destination.StartsWith("http", StringComparison.Ordinal))
+                { context.Response.StatusCode = 502; return; }
+                var target = Uri.UnescapeDataString(new Uri(Root, destination).AbsolutePath[5..]);
                 if (!Files.TryGetValue(path, out var source)) { context.Response.StatusCode = 404; return; }
                 if (context.Request.Headers.IfMatch != source.ETag || context.Request.Headers["Overwrite"] != "F" ||
                     !Files.TryAdd(target, source)) { context.Response.StatusCode = 412; return; }
@@ -363,9 +368,9 @@ internal sealed class WebDavServer : IAsyncDisposable
                     var bytes = Encoding.UTF8.GetBytes(file.Content);
                     var start = int.Parse(range[6..^1]);
                     context.Response.StatusCode = 206;
-                    context.Response.ContentLength = bytes.Length - start;
+                    if (!ShortBody) context.Response.ContentLength = bytes.Length - start;
                     context.Response.Headers.ContentRange = $"bytes {start}-{bytes.Length - 1}/{bytes.Length}";
-                    await context.Response.Body.WriteAsync(bytes.AsMemory(start));
+                    await context.Response.Body.WriteAsync(bytes.AsMemory(start, ShortBody ? 3 : bytes.Length - start));
                     return;
                 }
                 if (TruncateDownload)
@@ -373,6 +378,7 @@ internal sealed class WebDavServer : IAsyncDisposable
                     context.Response.ContentLength = Encoding.UTF8.GetByteCount(file.Content) + 10;
                     await context.Response.WriteAsync(file.Content[..(file.Content.Length / 2)]);
                     await context.Response.Body.FlushAsync();
+                    if (AfterPartialDownload is not null) await AfterPartialDownload();
                     context.Abort();
                     return;
                 }

@@ -85,8 +85,15 @@ try
             var failed = false;
             try
             {
-                var result = await engine.SyncOnceAsync(cancellation.Token, retryVerification: args[0] == "sync");
+                var result = await engine.SyncOnceAsync(cancellation.Token, retryVerification: args[0] == "sync",
+                    respectRetryDelay: args[0] == "watch");
                 failed |= result.Failed != 0;
+                var review = engine.State.ReadDeletionReview();
+                if (review.Length > 0)
+                {
+                    failed = true;
+                    Console.WriteLine($"[{name}] {review.Length} deletions await review in the desktop application.");
+                }
                 Console.WriteLine($"[{name}] Uploaded={result.Uploaded}, downloaded={result.Downloaded}, " +
                     $"deleted={result.Deleted}, conflicts={result.Conflicts}, failed={result.Failed}");
             }

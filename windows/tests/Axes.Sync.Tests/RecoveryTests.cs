@@ -5,17 +5,44 @@ namespace Axes.Sync.Tests;
 
 public sealed partial class SyncTests
 {
+    [Fact]
+    public async Task ResumedDownloadChecksTheRangeTotalWhenTheListingHadNoLength()
+    {
+        server.Files["unknown.bin"] = new ServerFile(new string('x', 100_000));
+        var client = new WebDavClient(http, server.Root);
+        var part = Path.Combine(engine.StateDirectory, "unknown.part");
+        var etag = server.Files["unknown.bin"].ETag;
+        server.AfterPartialDownload = async () =>
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!File.Exists(part) || new FileInfo(part).Length == 0) await Task.Delay(10, timeout.Token);
+        };
+        server.TruncateDownload = true;
+        await Assert.ThrowsAnyAsync<IOException>(() => client.DownloadAsync("unknown.bin", part, etag, default, resume: true));
+        var offset = new FileInfo(part).Length;
+        server.TruncateDownload = false;
+        server.ShortBody = true;
+        await Assert.ThrowsAsync<IOException>(() => client.DownloadAsync("unknown.bin", part, etag, default, resume: true));
+        Assert.True(File.Exists(part + ".resume"));
+        Assert.Equal(offset, new FileInfo(part).Length);
+        server.ShortBody = false;
+        await client.DownloadAsync("unknown.bin", part, etag, default, resume: true);
+        Assert.Equal(new string('x', 100_000), File.ReadAllText(part));
+    }
+
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task VerifiedFileRenameUsesMoveAndRecoversOrFallsBack(bool dropResponse, bool unsupported)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task VerifiedFileRenameUsesMoveAndRecoversOrFallsBack(bool dropResponse, bool unsupported, bool reverseProxy)
     {
         File.WriteAllText(Path.Combine(localFolder, "old.bin"), new string('x', 100_000));
         await engine.SyncOnceAsync();
         File.Move(Path.Combine(localFolder, "old.bin"), Path.Combine(localFolder, "new.bin"));
         server.DropMoveResponse = dropResponse;
         server.SupportsMove = !unsupported;
+        server.RejectAbsoluteMoveDestination = reverseProxy;
         server.Requests.Clear();
         await engine.SyncOnceAsync();
         if (dropResponse)
@@ -67,6 +94,9 @@ public sealed partial class SyncTests
         File.SetLastWriteTimeUtc(path, new DateTime(observed.Ticks, DateTimeKind.Utc));
         Assert.Equal(1, (await engine.SyncOnceAsync()).Uploaded);
         Assert.Equal("third", server.Files["scan.txt"].Content);
+        File.Delete(path);
+        await engine.SyncOnceAsync();
+        Assert.DoesNotContain("scan.txt", engine.State.ReadObservations().Keys);
     }
 
     [Theory]
