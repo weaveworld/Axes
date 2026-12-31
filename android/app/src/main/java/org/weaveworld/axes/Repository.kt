@@ -321,7 +321,8 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         transfers.slots.withPermit { gate.withLock { recoverEdits(); reconcileOffline(); ensureCached(id) } }
     }
 
-    private fun ensureCached(id: String, allowStale: Boolean = true, verifyContents: Boolean = true): CachedContent {
+    private fun ensureCached(id: String, allowStale: Boolean = true, verifyContents: Boolean = true,
+        requestOwner: Any? = null): CachedContent {
         var document = dao.document(id) ?: throw IOException("File no longer exists")
         require(!document.directory) { "Select a file" }
         var file = localContent(document)
@@ -368,7 +369,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
         val previousBusy = busy.value
         busy.value = "Downloading ${document.name}"
         try {
-            val downloaded = DavClient(connection.url, connection.username, vault.password(connection.id), transfers)
+            val downloaded = DavClient(connection.url, connection.username, vault.password(connection.id), transfers, requestOwner)
                 .download(document.path, temporary, document.etag, document.size, resume = true)
             val tag = downloaded.etag
             val modified = downloaded.modified.takeIf { it > 0 } ?: document.modified.takeIf {
@@ -614,7 +615,7 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
     }
 
     suspend fun sync(offlineConnectionId: String? = null, retryPending: Boolean = false,
-        background: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        background: Boolean = false, requestOwner: Any? = null): Boolean = withContext(Dispatchers.IO) {
         syncGate.withLock {
             if (retryPending) storageError.value = null
             if (storageError.value != null) return@withLock false
@@ -665,12 +666,14 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                         var successful = true
                         gate.withLock { busy.value = "Synchronizing ${connection.name}" }
                         try {
-                            val client = DavClient(connection.url, connection.username, vault.password(connection.id), transfers)
+                            val client = DavClient(connection.url, connection.username, vault.password(connection.id), transfers, requestOwner)
                             val queued = dao.operations(connection.id).sortedWith(compareBy<Operation> {
                                 when (it.kind) { "MKCOL" -> 0; "UPLOAD", "UPLOAD_VERIFY" -> 1; else -> 2 }
                             }.thenBy { it.kind.startsWith("UPLOAD") && it.payload == null })
                             val deletions = queued.filter { it.kind == "DELETE" }
-                            val tracked = dao.documents(connection.id).count { it.remote && !it.directory }
+                            val documents = dao.documents(connection.id)
+                            val tracked = documents.count { it.remote && !it.directory }
+                            val sizes = documents.associate { it.id to it.size }
                             if (deletions.size >= 100 || deletions.size >= 20 && deletions.size >= tracked)
                                 gate.withLock { deletions.filterNot(Operation::deletionApproved).forEach { old ->
                                     dao.operation(old.id)?.let { dao.put(it.copy(reviewRequired = true)) }
@@ -683,7 +686,6 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                     .takeWhile { it.kind.startsWith("UPLOAD") && (it.payload == null) == (queued[index].payload == null) }
                                     else listOf(queued[index])
                                 index += group.size
-                                val sizes = dao.documents(connection.id).associate { it.id to it.size }
                                 val ordered = group.sortedBy { sizes[it.documentId] ?: 0 }
                                 val batch = mutableListOf<Operation>()
                                 var first = 0; var last = ordered.lastIndex
@@ -773,7 +775,8 @@ class Repository(private val context: Context, private val db: AxesDatabase, pri
                                             val current = dao.document(document.id)
                                             if (current?.pinned == true && current.remote) {
                                                 try {
-                                                    ensureCached(current.id, allowStale = false, verifyContents = verifyContents)
+                                                    ensureCached(current.id, allowStale = false, verifyContents = verifyContents,
+                                                        requestOwner = requestOwner)
                                                 } catch (e: Exception) {
                                                     if (e is kotlinx.coroutines.CancellationException || TransferPolicy.isDiskFull(e)) throw e
                                                     successful = false

@@ -347,6 +347,7 @@ class RepositoryTest {
         assertFalse(repository.sync())
         val operation = database.dao().documentOperations(id).single()
         assertEquals("UPLOAD_VERIFY", operation.kind)
+        assertNull(operation.automaticRetryAt)
         assertEquals(original, File(context.filesDir, "pending/${operation.payload}").readText())
         assertEquals(original, repository.cachedFile(id).readText())
         val before = requests.count { it.startsWith("PUT ") }

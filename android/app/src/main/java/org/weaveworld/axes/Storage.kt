@@ -47,7 +47,11 @@ data class Operation(@PrimaryKey val id: String, val documentId: String, val con
     val created: Long = System.currentTimeMillis(), val source: String? = null,
     @ColumnInfo(defaultValue = "0") val attempts: Int = 0, val nextAttempt: Long? = null,
     val failedRevision: String? = null, @ColumnInfo(defaultValue = "0") val reviewRequired: Boolean = false,
-    @ColumnInfo(defaultValue = "0") val deletionApproved: Boolean = false)
+    @ColumnInfo(defaultValue = "0") val deletionApproved: Boolean = false) {
+    val automaticRetryAt: Long? get() = nextAttempt.takeUnless {
+        kind == "UPLOAD_VERIFY" || reviewRequired && !deletionApproved
+    }
+}
 
 @Entity(tableName = "events")
 data class Event(@PrimaryKey(autoGenerate = true) val id: Long = 0, val time: Long = System.currentTimeMillis(),

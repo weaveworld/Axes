@@ -19,7 +19,8 @@ public sealed class SyncSession : IAsyncDisposable
     private SessionStatus status = new("Starting");
     public ConnectionProfile Profile { get; }
     private WebDavClient? remote;
-    private SyncEngine? activeEngine;
+    private DeletionCandidate[] deletionReview = [];
+    private readonly List<DeletionCandidate> approvals = [];
     private readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
     private long speedSampleAt = Stopwatch.GetTimestamp();
     private long speedSampleBytes;
@@ -45,7 +46,7 @@ public sealed class SyncSession : IAsyncDisposable
                 var phase = transfer?.Action ?? (current.Phase == "Up to date" && queued.Count > 0 ?
                     "Changes pending" : current.Phase);
                 return current with { Phase = phase, Pending = queued.Count, Transfer = transfer,
-                    UploadBytesPerSecond = uploadSpeed, Deletions = activeEngine?.State.ReadDeletionReview() };
+                    UploadBytesPerSecond = uploadSpeed, Deletions = Volatile.Read(ref deletionReview) };
             }
         }
     }
@@ -144,9 +145,9 @@ public sealed class SyncSession : IAsyncDisposable
                         messages.TryDequeue(out _);
                 }, Cloud, transfers, profile.VerifyUploads);
                 engine.ProgressChanged += phase => status = status with { Phase = phase };
-                lock (wake) activeEngine = engine;
+                var initialPending = engine.State.ReadPending();
                 lock (wake)
-                    queued.UnionWith(engine.State.ReadPending().Keys);
+                    queued.UnionWith(initialPending.Keys);
                 engine.State.PendingChanged += (path, pending) =>
                 {
                     lock (wake)
@@ -245,6 +246,14 @@ public sealed class SyncSession : IAsyncDisposable
                     try
                     {
                         status = status with { Phase = "Checking for changes" };
+                        DeletionCandidate[] reviewed;
+                        lock (wake)
+                        {
+                            reviewed = approvals.ToArray();
+                            approvals.Clear();
+                        }
+                        // Keep database work on the worker: state notifications acquire wake while holding the database lock.
+                        if (reviewed.Length > 0) engine.State.ApproveDeletions(reviewed);
                         var result = await engine.SyncOnceAsync(cancellation.Token, paths, polling?.Token ?? default,
                             backgroundPoll: polling is not null, renames: moves, retryVerification: retryVerification,
                             respectRetryDelay: true);
@@ -268,6 +277,7 @@ public sealed class SyncSession : IAsyncDisposable
                                 retryAt[path] = Environment.TickCount64 + Math.Max(0, next - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                         var issue = pending.Values.FirstOrDefault(p => p.Error is not null);
                         var review = engine.State.ReadDeletionReview();
+                        Volatile.Write(ref deletionReview, review);
                         status = new SessionStatus(pending.Count == 0 ? "Up to date" : "Needs attention",
                             DateTimeOffset.Now, result, Error: review.Length > 0 ?
                                 $"Review {review.Length} planned deletions before they continue." : issue is null ? null :
@@ -319,7 +329,6 @@ public sealed class SyncSession : IAsyncDisposable
             }
             finally
             {
-                lock (wake) activeEngine = null;
                 Cloud?.Dispose();
                 Cloud = null;
                 engine?.Dispose();
@@ -340,7 +349,7 @@ public sealed class SyncSession : IAsyncDisposable
     public void ApproveDeletions(DeletionCandidate[] reviewed)
     {
         lock (wake)
-            activeEngine?.State.ApproveDeletions(reviewed);
+            approvals.AddRange(reviewed);
         RequestSync();
     }
 

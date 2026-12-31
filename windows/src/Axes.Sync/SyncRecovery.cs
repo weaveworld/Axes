@@ -16,7 +16,12 @@ public sealed partial class SyncState
             var result = new Dictionary<string, RetryState>(StringComparer.OrdinalIgnoreCase);
             if ((long)command.ExecuteScalar()! == 0)
                 return result;
-            command.CommandText = "SELECT path, revision, next_attempt FROM retry_state;";
+            // Manual holds must not turn an expired historical deadline into a busy background loop.
+            command.CommandText = """
+                SELECT r.path, r.revision, CASE WHEN p.kind = 'VerificationFailed' OR d.approved = 0
+                    THEN NULL ELSE r.next_attempt END
+                FROM retry_state r JOIN pending p USING(path) LEFT JOIN deletion_review d USING(path);
+                """;
             using var reader = command.ExecuteReader();
             while (reader.Read())
                 result.Add(reader.GetString(0), new RetryState(reader.GetString(1),
@@ -56,10 +61,11 @@ public sealed partial class SyncState
             command.Transaction = transaction;
             command.CommandText = "SELECT path FROM deletion_review;";
             var old = new List<string>();
+            var currentPaths = candidates.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
             using (var reader = command.ExecuteReader())
                 while (reader.Read()) old.Add(reader.GetString(0));
             foreach (var path in old.Where(p => (included is null || included(p)) &&
-                !candidates.Any(c => c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))))
+                !currentPaths.Contains(p)))
             {
                 command.CommandText = "DELETE FROM deletion_review WHERE path = $path;";
                 command.Parameters.Clear();

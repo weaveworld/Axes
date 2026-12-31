@@ -65,19 +65,21 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
             repository.dao.put(Event(connectionId = "", message = "Background notification deferred: ${e.message}", error = true))
         }
         val workerJob = currentCoroutineContext().job
+        val requestOwner = Any()
         val monitor = launch(Dispatchers.Default) {
             try {
                 while (isActive) {
                     delay(1000)
-                    if (isStopped) { DavClient.cancelTransfers(repository.transfers); break }
+                    if (isStopped) { DavClient.cancelTransfers(repository.transfers, requestOwner); break }
                     if (foreground) setForeground(getForegroundInfo())
                 }
-            } finally { if (isStopped || !workerJob.isActive) DavClient.cancelTransfers(repository.transfers) }
+            } finally { if (isStopped || !workerJob.isActive) DavClient.cancelTransfers(repository.transfers, requestOwner) }
         }
         try {
-            val successful = repository.sync(inputData.getString("offlineConnection"), inputData.getBoolean("manual", false), background = true)
+            val successful = repository.sync(inputData.getString("offlineConnection"), inputData.getBoolean("manual", false),
+                background = true, requestOwner = requestOwner)
             val operations = repository.dao.connections().filterNot(Connection::paused).flatMap { repository.dao.operations(it.id) }
-            val next = operations.mapNotNull(Operation::nextAttempt).minOrNull() ?: if (!successful && operations.isEmpty() &&
+            val next = operations.mapNotNull(Operation::automaticRetryAt).minOrNull() ?: if (!successful && operations.isEmpty() &&
                 repository.storageError.value == null)
                 System.currentTimeMillis() + 60_000 else null
             if (next != null) {

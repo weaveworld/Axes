@@ -235,7 +235,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     val pending = operations.count { it.connectionId == connectionId }
-                    operations.mapNotNull(Operation::nextAttempt).minOrNull()?.let { at ->
+                    operations.mapNotNull(Operation::automaticRetryAt).minOrNull()?.let { at ->
                         Text("Next retry: ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at))}",
                             Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
                     }

@@ -25,7 +25,7 @@ class DavException(val status: Int, message: String) : IOException("HTTP $status
 
 /** A connection is confined to its configured DAV root; credentials never follow redirects. */
 class DavClient(url: String, private val username: String, private val password: String,
-    private val transfers: TransferPolicy = TransferPolicy()) {
+    private val transfers: TransferPolicy = TransferPolicy(), private val requestOwner: Any? = null) {
     val root: HttpUrl = url.toHttpUrl().let { parsed ->
         require(parsed.query == null && parsed.fragment == null) { "Use a folder URL without a query or fragment" }
         require(parsed.username.isEmpty() && parsed.password.isEmpty()) { "Enter credentials separately" }
@@ -42,7 +42,7 @@ class DavClient(url: String, private val username: String, private val password:
     }.build()
 
     private fun request(path: String, directory: Boolean = false): Request.Builder = Request.Builder().url(url(path, directory))
-        .tag(TransferPolicy::class.java, transfers).apply {
+        .tag(TransferPolicy::class.java, transfers).tag(Any::class.java, requestOwner).apply {
         if (username.isNotEmpty() || password.isNotEmpty()) header("Authorization", Credentials.basic(username, password))
     }
 
@@ -327,10 +327,12 @@ class DavClient(url: String, private val username: String, private val password:
     }
 
     companion object {
-        fun cancelTransfers(policy: TransferPolicy) {
+        fun cancelTransfers(policy: TransferPolicy, requestOwner: Any? = null) {
             // Closing active sockets makes worker cancellation prompt; queued sources stay on disk.
             // Synchronous calls leave the dispatcher after headers, so retain body readers until their response closes.
+            // A run owns its calls even when another worker or an opened file shares the transfer budget.
             (policy.calls + http.dispatcher.runningCalls().filter { it.request().tag(TransferPolicy::class.java) === policy })
+                .filter { requestOwner == null || it.request().tag(Any::class.java) === requestOwner }
                 .forEach { it.cancel() }
         }
         private val HTTP_DATE = DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)

@@ -5,6 +5,55 @@ namespace Axes.Sync.Tests;
 
 public sealed partial class SyncTests
 {
+    [Theory]
+    [InlineData(-2)]
+    [InlineData(2)]
+    public async Task ExpiredOrFutureObservationsCannotHideChangedContents(int days)
+    {
+        var path = Path.Combine(localFolder, "audit.txt");
+        File.WriteAllText(path, "first");
+        await engine.SyncOnceAsync();
+        await engine.SyncOnceAsync();
+        var observed = engine.State.ReadObservations()["audit.txt"];
+        File.WriteAllText(path, "other");
+        File.SetLastWriteTimeUtc(path, new DateTime(observed.Ticks, DateTimeKind.Utc));
+        engine.State.Observe("audit.txt", observed with { CheckedAt = DateTimeOffset.UtcNow.AddDays(days).ToUnixTimeMilliseconds() });
+        Assert.Equal(1, (await engine.SyncOnceAsync(backgroundPoll: true)).Uploaded);
+        Assert.Equal("other", server.Files["audit.txt"].Content);
+    }
+
+    [Fact]
+    public async Task ChangedPendingBytesWithPreservedDateEscapeAPermanentRetryHold()
+    {
+        var path = Path.Combine(localFolder, "pending.txt");
+        File.WriteAllText(path, "first");
+        var date = File.GetLastWriteTimeUtc(path);
+        server.FailPut = true;
+        await engine.SyncOnceAsync();
+        var revision = engine.State.ReadRetries()["pending.txt"].Revision;
+        engine.State.RecordRetry("pending.txt", revision,
+            new HttpRequestException("Forbidden", null, System.Net.HttpStatusCode.Forbidden));
+        File.WriteAllText(path, "a different revision");
+        File.SetLastWriteTimeUtc(path, date);
+        server.FailPut = false;
+        Assert.Equal(1, (await engine.SyncOnceAsync(respectRetryDelay: true)).Uploaded);
+        Assert.Equal("a different revision", server.Files["pending.txt"].Content);
+    }
+
+    [Fact]
+    public void DeletionReviewSuppressesHistoricalRetryDeadlinesUntilApproved()
+    {
+        var review = Enumerable.Range(0, 100).Select(i => new DeletionCandidate($"file-{i}", "server", "one")).ToArray();
+        engine.State.Queue("file-0", "DeleteRemote");
+        engine.State.RecordFailure("file-0", "network error");
+        engine.State.RecordRetry("file-0", "one", new HttpRequestException("network error"));
+        Assert.NotNull(engine.State.ReadRetries()["file-0"].NextAttempt);
+        engine.State.PlanDeletions(review, 100);
+        Assert.Null(engine.State.ReadRetries()["file-0"].NextAttempt);
+        engine.State.ApproveDeletions(review);
+        Assert.NotNull(engine.State.ReadRetries()["file-0"].NextAttempt);
+    }
+
     [Fact]
     public async Task ResumedDownloadChecksTheRangeTotalWhenTheListingHadNoLength()
     {

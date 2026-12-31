@@ -9,6 +9,36 @@ import org.junit.Test
 import java.io.File
 
 class DavClientTest {
+    @Test fun cancellingOneWorkerLeavesOtherReadersOnTheSamePolicyRunning() {
+        val policy = TransferPolicy(minimumFreeBytes = 0)
+        val owner = Any()
+        val first = File.createTempFile("axes-cancel", ".part")
+        val second = File.createTempFile("axes-reader", ".part")
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
+                if (request.path!!.endsWith("worker.bin")) MockResponse().setBody("x".repeat(1000))
+                    .throttleBody(1, 100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                else MockResponse().setBody("other reader").setBodyDelay(1, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        try {
+            val worker = DavClient(server.url("/dav/").toString(), "", "", policy, owner)
+            val reader = DavClient(server.url("/dav/").toString(), "", "", policy, Any())
+            val cancelled = executor.submit<java.io.IOException?> {
+                try { worker.download("worker.bin", first, null); null } catch (e: java.io.IOException) { e }
+            }
+            assertNotNull(server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+            val continuing = executor.submit<DavDownload> { reader.download("reader.bin", second, null) }
+            assertNotNull(server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+            DavClient.cancelTransfers(policy, owner)
+            assertNotNull(cancelled.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            continuing.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("other reader", second.readText())
+        } finally {
+            DavClient.cancelTransfers(policy); executor.shutdownNow(); first.delete(); second.delete()
+        }
+    }
+
     @Test fun resumedDownloadUsesTheRangeTotalEvenWhenListingLengthWasUnknown() {
         val target = File.createTempFile("axes-resume", ".part")
         val body = "a".repeat(100_000)

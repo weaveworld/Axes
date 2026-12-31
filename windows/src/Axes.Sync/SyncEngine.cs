@@ -321,19 +321,20 @@ public sealed class SyncEngine : IDisposable
                         }
                         await using var stream = new FileStream(filename, FileMode.Open,
                             FileAccess.Read, FileShare.Read);
-                        if (!files.ContainsKey(path))
-                        {
-                            // Discover new paths without reading the whole backlog before the first transfer.
-                            local.Add(path, UnhashedLocal);
-                            continue;
-                        }
+                        var existing = files.GetValueOrDefault(path);
                         var ticks = File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks;
-                        var id = LocalFileId(path);
-                        if (backgroundPoll && changes is null && id is not null &&
-                            observations.TryGetValue(path, out var observed) && observed.Hash == files[path].Hash &&
+                        var mayReuse = changes is null && !retryVerification && (backgroundPoll && existing is not null ||
+                            respectRetryDelay && existing is null && retries.ContainsKey(path));
+                        var id = existing is not null || mayReuse ? LocalFileId(path) : null;
+                        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        if (mayReuse && id is not null &&
+                            observations.TryGetValue(path, out var observed) &&
+                            observed.Hash == (existing?.Hash ?? pending.GetValueOrDefault(path)?.Hash) &&
                             observed.Length == stream.Length && observed.Ticks == ticks && observed.FileId == id &&
-                            observed.CheckedAt > DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeMilliseconds())
+                            observed.CheckedAt > now - 86_400_000 && observed.CheckedAt <= now)
                             local.Add(path, observed.Hash);
+                        else if (existing is null)
+                            local.Add(path, UnhashedLocal); // Read new backlog files only when a transfer starts.
                         else
                         {
                             var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
@@ -672,12 +673,6 @@ public sealed class SyncEngine : IDisposable
                 var revision = localHash + "\n" + observedModified + "\n" + entry?.ETag;
                 if (heldDeletions.Contains(path))
                     return;
-                if (respectRetryDelay && !retryVerification && retries.TryGetValue(path, out var retry) &&
-                    retry.Revision == revision && (retry.NextAttempt is null || retry.NextAttempt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
-                {
-                    deferDeletes = true;
-                    return;
-                }
                 var temporary = Path.Combine(StateDirectory, "transfers",
                     Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(path.ToUpperInvariant()))) + ".part");
                 DownloadedFile? content = null;
@@ -690,6 +685,16 @@ public sealed class SyncEngine : IDisposable
                         await using var current = new FileStream(GetLocalPath(path), FileMode.Open,
                             FileAccess.Read, FileShare.Read);
                         localHash = Convert.ToHexString(await SHA256.HashDataAsync(current, transferToken));
+                        State.Observe(path, new LocalObservation(current.Length, File.GetLastWriteTimeUtc(current.SafeFileHandle).Ticks,
+                            LocalFileId(path), localHash, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+                    }
+                    // Retry identity uses actual bytes, never the discovery marker for an untracked file.
+                    revision = localHash + "\n" + observedModified + "\n" + entry?.ETag;
+                    if (respectRetryDelay && !retryVerification && retries.TryGetValue(path, out var retry) &&
+                        retry.Revision == revision && (retry.NextAttempt is null || retry.NextAttempt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
+                    {
+                        deferDeletes = true;
+                        return;
                     }
                     // Hold a failed content check until explicit retry or a local edit, avoiding repeated conflict copies.
                     if (change is { Kind: "VerificationFailed" } && localHash == change.Hash && !retryVerification &&
