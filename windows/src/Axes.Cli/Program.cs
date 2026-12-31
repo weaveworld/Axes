@@ -23,6 +23,7 @@ try
         throw new ArgumentException("Configure at least one connection and a positive polling interval.");
     var roots = settings.Connections.Select(c => Path.TrimEndingDirectorySeparator(
         Path.GetFullPath(c.LocalFolder, Path.GetDirectoryName(configurationPath)!))).ToArray();
+    var transfers = new TransferPolicy(settings.MaximumTransfers, settings.MinimumFreeBytes, settings.MaximumSnapshotBytes);
     for (var i = 0; i < roots.Length; i++)
         for (var j = 0; j < i; j++)
             if (roots[i].Equals(roots[j], StringComparison.OrdinalIgnoreCase) ||
@@ -57,7 +58,7 @@ try
         }
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            Timeout = TimeSpan.FromMinutes(10)
+            Timeout = Timeout.InfiniteTimeSpan
         };
         clients.Add(http);
         if (connection.Username is not null)
@@ -71,7 +72,8 @@ try
         }
         engines.Add((connection.Name, new SyncEngine(roots[i],
             new WebDavClient(http, url, connection.Username ?? ""), connection.ExcludedPaths,
-            message => Console.WriteLine($"[{connection.Name}] {message}"))));
+            message => Console.WriteLine($"[{connection.Name}] {message}"), transfers: transfers,
+            verifyUploads: connection.VerifyUploads)));
     }
     if (args[0] == "status")
         return 0;
@@ -83,7 +85,7 @@ try
             var failed = false;
             try
             {
-                var result = await engine.SyncOnceAsync(cancellation.Token);
+                var result = await engine.SyncOnceAsync(cancellation.Token, retryVerification: args[0] == "sync");
                 failed |= result.Failed != 0;
                 Console.WriteLine($"[{name}] Uploaded={result.Uploaded}, downloaded={result.Downloaded}, " +
                     $"deleted={result.Deleted}, conflicts={result.Conflicts}, failed={result.Failed}");
@@ -121,6 +123,9 @@ finally
 internal sealed record Settings
 {
     public int PollIntervalSeconds { get; init; } = 30;
+    public int MaximumTransfers { get; init; } = 3;
+    public long MinimumFreeBytes { get; init; } = 1L << 30;
+    public long MaximumSnapshotBytes { get; init; } = 16L << 30;
     public required Connection[] Connections { get; init; }
 }
 
@@ -132,4 +137,5 @@ internal sealed record Connection
     public string? Username { get; init; }
     public string? PasswordEnvironmentVariable { get; init; }
     public string[] ExcludedPaths { get; init; } = [];
+    public bool VerifyUploads { get; init; } = true;
 }

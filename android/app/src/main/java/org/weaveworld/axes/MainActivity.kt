@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
         val connections by repository.dao.observeConnections().collectAsStateWithLifecycle(emptyList())
         val events by repository.dao.observeEvents().collectAsStateWithLifecycle(emptyList())
         val busy by repository.busy.collectAsStateWithLifecycle()
+        val storageError by repository.storageError.collectAsStateWithLifecycle()
         var connectionId by rememberSaveable { mutableStateOf("") }
         var path by rememberSaveable { mutableStateOf("") }
         var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -99,6 +100,7 @@ class MainActivity : ComponentActivity() {
         var export by remember { mutableStateOf<Document?>(null) }
         var offlineFolder by remember { mutableStateOf(false) }
         var dateAccessDialog by remember { mutableStateOf(false) }
+        var transferSettings by remember { mutableStateOf(false) }
         var sharedDateAccess by remember { mutableStateOf(CachedContent.hasSharedDateAccess(this@MainActivity)) }
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
@@ -210,11 +212,13 @@ class MainActivity : ComponentActivity() {
                                 }) }
                             }
                         }
-                        IconButton(onClick = { run { repository.sync() } }, enabled = busy == null) { Icon(Icons.Outlined.Sync, "Sync now") }
+                        IconButton(onClick = { run { repository.sync(retryPending = true) } }, enabled = busy == null) { Icon(Icons.Outlined.Sync, "Sync now") }
                         Box {
                             IconButton(onClick = { connectionMenu = true }) { Icon(Icons.Outlined.MoreVert, "Connection settings") }
                             DropdownMenu(expanded = connectionMenu, onDismissRequest = { connectionMenu = false }) {
                                 DropdownMenuItem(text = { Text("Shared offline folder") }, onClick = { connectionMenu = false; offlineFolder = true })
+                                DropdownMenuItem(text = { Text("Transfer settings") }, enabled = busy == null,
+                                    onClick = { connectionMenu = false; transferSettings = true })
                                 DropdownMenuItem(text = { Text("Edit connection") }, onClick = { connectionMenu = false; editConnection = connection })
                                 DropdownMenuItem(text = { Text(if (connection?.paused == true) "Resume sync" else "Pause sync") }, onClick = {
                                     connectionMenu = false; connection?.let { run { repository.pause(it.id) } }
@@ -224,6 +228,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     val pending = operations.count { it.connectionId == connectionId }
+                    storageError?.let {
+                        Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { transferSettings = true }) { Text("Transfer settings") }
+                    }
                     Text(when {
                         connection?.paused == true -> "Synchronization paused"
                         busy != null -> busy!!
@@ -274,7 +283,7 @@ class MainActivity : ComponentActivity() {
                         else {
                             val id = connectionId
                             run {
-                                val successful = repository.sync(id)
+                                val successful = repository.sync(id, retryPending = true)
                                 val pending = withContext(Dispatchers.IO) { repository.dao.operations(id).isNotEmpty() }
                                 snackbar.showSnackbar(if (!successful) "Some changes could not synchronize. Check Activity."
                                     else if (pending) "Offline changes queued for synchronization" else "Offline changes synchronized")
@@ -411,6 +420,12 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(24.dp))
             }
         } }
+        if (transferSettings) TransferSettingsDialog(repository.transfers, repository.verifyUploads(connectionId),
+            onDismiss = { transferSettings = false }) { maximum, reserve, snapshots, verify -> run {
+                repository.configureTransfers(maximum, reserve, snapshots)
+                repository.setUploadVerification(connectionId, verify)
+                transferSettings = false
+            } }
         if (dateAccessDialog) AlertDialog(onDismissRequest = { dateAccessDialog = false },
             title = { Text("Preserve shared-file dates") }, text = {
                 Text("Android's All files access allows Axes to preserve and repair shared-file dates. " +
@@ -473,6 +488,31 @@ class MainActivity : ComponentActivity() {
         }
     }, enabled = url.isNotBlank() && !connecting) { Text(if (connecting) "Connecting…" else "Connect") } },
         dismissButton = { TextButton(onClick = onDismiss, enabled = !connecting) { Text("Cancel") } })
+}
+
+@Composable private fun TransferSettingsDialog(policy: TransferPolicy, initialVerification: Boolean,
+    onDismiss: () -> Unit, onSave: (Int, Long, Long, Boolean) -> Unit) {
+    var maximum by remember { mutableStateOf(policy.maximumTransfers.toString()) }
+    var reserve by remember { mutableStateOf((policy.minimumFreeBytes / 1048576).toString()) }
+    var snapshots by remember { mutableStateOf((policy.maximumSnapshotBytes / 1048576).toString()) }
+    var verify by remember { mutableStateOf(initialVerification) }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Transfer settings") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Transfer and space limits apply to all connections.")
+            OutlinedTextField(maximum, { maximum = it }, label = { Text("Simultaneous transfers (1–16)") }, singleLine = true)
+            OutlinedTextField(reserve, { reserve = it }, label = { Text("Keep free space (MiB)") }, singleLine = true)
+            OutlinedTextField(snapshots, { snapshots = it }, label = { Text("Temporary upload copies limit (MiB)") }, singleLine = true)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(verify, { verify = it })
+                Text("Verify this connection's uploaded contents using a server checksum or download")
+            }
+        }
+    }, confirmButton = { TextButton(onClick = {
+        onSave(maximum.toInt(), Math.multiplyExact(reserve.toLong(), 1048576),
+            Math.multiplyExact(snapshots.toLong(), 1048576), verify)
+    }, enabled = maximum.toIntOrNull() in 1..16 && (reserve.toLongOrNull() ?: -1) in 0..(Long.MAX_VALUE / 1048576) &&
+        (snapshots.toLongOrNull() ?: -1) in 0..(Long.MAX_VALUE / 1048576)) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
 @Composable private fun NameDialog(title: String, initial: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {

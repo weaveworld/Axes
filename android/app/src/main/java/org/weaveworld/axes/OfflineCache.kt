@@ -87,6 +87,7 @@ data class OfflineEntry(val path: String, val directory: Boolean, val uri: Uri)
 
 /** Private metadata owns only the files Axes created. Unknown files in the chosen folder are never overwritten. */
 class OfflineCache(private val context: Context) {
+    var transfers: TransferPolicy = TransferPolicy()
     val privateDirectory = File(context.filesDir, "content").apply { mkdirs() }
     private val record = AtomicFile(File(context.filesDir, "offline.json"))
     private val state = try { JSONObject(record.openRead().use { it.readBytes().toString(Charsets.UTF_8) }) }
@@ -153,12 +154,27 @@ class OfflineCache(private val context: Context) {
                     val child = OfflineEntry(if (path.isEmpty()) it.getString(1) else "$path/${it.getString(1)}",
                         it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR,
                         DocumentsContract.buildDocumentUriUsingTree(root!!, it.getString(0)))
+                    if (TransferPolicy.ignoredPath.containsMatchIn(child.path)) continue
                     entries.add(child)
                     if (child.directory) folders.add(child.path to child.uri)
                 }
             }
         }
         return entries
+    }
+
+    @Synchronized fun adopt(document: Document, uri: Uri, hash: String) {
+        files.put(document.id, JSONObject().put("uri", uri.toString()).put("path", document.path).put("hash", hash))
+        save()
+        val privateFile = File(privateDirectory, document.id)
+        if (privateFile.exists()) {
+            if (sha256(privateFile) == hash) check(privateFile.delete()) { "Cannot remove redundant private cache" }
+            else {
+                val retained = File(context.filesDir, "recovery/${java.util.UUID.randomUUID()}/${document.name}")
+                retained.parentFile!!.mkdirs()
+                check(privateFile.renameTo(retained)) { "Cannot retain the previous private cache" }
+            }
+        }
     }
 
     @Synchronized fun replace(document: Document, connection: Connection, source: File) {
@@ -213,8 +229,13 @@ class OfflineCache(private val context: Context) {
         }
         // Preserve the complete private staging file until the shared write and its checksum are committed.
         entry.put("writing", hash); save()
-        context.contentResolver.openOutputStream(Uri.parse(entry.getString("uri")), "wt")!!.use { output ->
-            recovery.inputStream().use { it.copyTo(output) }
+        context.contentResolver.openFileDescriptor(Uri.parse(entry.getString("uri")), "rw")!!.use { descriptor ->
+            val stats = Os.fstatvfs(descriptor.fileDescriptor)
+            transfers.reserveSpace(stats.f_bavail * stats.f_frsize, recovery.length()).use {
+                context.contentResolver.openOutputStream(Uri.parse(entry.getString("uri")), "wt")!!.use { output ->
+                    recovery.inputStream().use { it.copyTo(output) }
+                }
+            }
         }
         check(sha256(CachedContent(context, Uri.parse(entry.getString("uri")))) == hash) { "Cannot verify shared offline file" }
         val cached = CachedContent(context, Uri.parse(entry.getString("uri")))

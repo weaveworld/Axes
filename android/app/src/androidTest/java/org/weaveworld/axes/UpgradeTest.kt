@@ -31,7 +31,9 @@ class UpgradeTest {
                     uploaded = request.body.readUtf8()
                     return MockResponse().setResponseCode(201).setHeader("ETag", "\"uploaded\"")
                 }
-                if (request.method == "GET") return MockResponse().setHeader("ETag", "\"cached\"").setBody("offline content")
+                if (request.method == "GET") return if (request.path == "/pending.txt")
+                    MockResponse().setHeader("ETag", "\"uploaded\"").setBody(uploaded.orEmpty()) else
+                    MockResponse().setHeader("ETag", "\"cached\"").setBody("offline content")
                 if (request.method == "REPORT") return MockResponse().setResponseCode(405)
                 val paths = if (request.getHeader("Depth") == "0") listOf("/")
                     else listOf("/", "/cached.txt") + if (uploaded == null) emptyList() else listOf("/pending.txt")

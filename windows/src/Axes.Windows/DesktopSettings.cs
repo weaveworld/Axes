@@ -16,6 +16,7 @@ public sealed record ConnectionProfile
     public bool UseCloudFiles { get; init; } = true;
     public bool Enabled { get; init; } = true;
     public string[] ExcludedPaths { get; init; } = [];
+    public bool VerifyUploads { get; init; } = true;
 
     public bool CanReusePassword(Uri endpoint, string username) =>
         Username == username && Uri.TryCreate(Url, UriKind.Absolute, out var saved) &&
@@ -51,6 +52,9 @@ public sealed record ConnectionProfile
 public sealed record DesktopSettings
 {
     public int PollIntervalSeconds { get; init; } = 15;
+    public int MaximumTransfers { get; init; } = 3;
+    public long MinimumFreeBytes { get; init; } = 1L << 30;
+    public long MaximumSnapshotBytes { get; init; } = 16L << 30;
     public List<ConnectionProfile> Connections { get; init; } = [];
     public static string Filename { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axes", "settings.json");

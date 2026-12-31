@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using Axes.Sync;
@@ -6,7 +7,8 @@ using Axes.Sync;
 namespace Axes.Windows;
 
 public sealed record SessionStatus(string Phase, DateTimeOffset? LastSync = null,
-    SyncResult? Result = null, int Pending = 0, string? Error = null, FileTransfer? Transfer = null);
+    SyncResult? Result = null, int Pending = 0, string? Error = null, FileTransfer? Transfer = null,
+    double UploadBytesPerSecond = 0);
 
 public sealed class SyncSession : IAsyncDisposable
 {
@@ -18,17 +20,31 @@ public sealed class SyncSession : IAsyncDisposable
     public ConnectionProfile Profile { get; }
     private WebDavClient? remote;
     private readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
+    private long speedSampleAt = Stopwatch.GetTimestamp();
+    private long speedSampleBytes;
+    private double uploadSpeed;
     public SessionStatus Status
     {
         get
         {
             lock (wake)
             {
+                // Sample cumulative bytes so files finishing between UI refreshes still contribute to the total rate.
+                var now = Stopwatch.GetTimestamp();
+                var seconds = Stopwatch.GetElapsedTime(speedSampleAt, now).TotalSeconds;
+                if (seconds >= 1)
+                {
+                    var sent = remote?.UploadedBytes ?? 0;
+                    uploadSpeed = (sent - speedSampleBytes) / seconds;
+                    speedSampleBytes = sent;
+                    speedSampleAt = now;
+                }
                 var current = Volatile.Read(ref status);
                 var transfer = remote?.CurrentTransfer;
                 var phase = transfer?.Action ?? (current.Phase == "Up to date" && queued.Count > 0 ?
                     "Changes pending" : current.Phase);
-                return current with { Phase = phase, Pending = queued.Count, Transfer = transfer };
+                return current with { Phase = phase, Pending = queued.Count, Transfer = transfer,
+                    UploadBytesPerSecond = uploadSpeed };
             }
         }
     }
@@ -83,14 +99,14 @@ public sealed class SyncSession : IAsyncDisposable
 
     public CloudFilesProvider? Cloud { get; private set; }
 
-    public SyncSession(ConnectionProfile profile, int pollIntervalSeconds)
+    public SyncSession(ConnectionProfile profile, int pollIntervalSeconds, TransferPolicy? transfers = null)
     {
         Profile = profile;
         worker = Task.Run(async () =>
         {
             using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             {
-                Timeout = TimeSpan.FromMinutes(10)
+                Timeout = Timeout.InfiniteTimeSpan
             };
             SyncEngine? engine = null;
             try
@@ -125,7 +141,8 @@ public sealed class SyncSession : IAsyncDisposable
                     messages.Enqueue(DateTime.Now.ToString("HH:mm:ss ") + message);
                     while (messages.Count > 200)
                         messages.TryDequeue(out _);
-                }, Cloud);
+                }, Cloud, transfers, profile.VerifyUploads);
+                engine.ProgressChanged += phase => status = status with { Phase = phase };
                 lock (wake)
                     queued.UnionWith(engine.State.ReadPending().Keys);
                 engine.State.PendingChanged += (path, pending) =>
@@ -164,14 +181,16 @@ public sealed class SyncSession : IAsyncDisposable
                 var interrupted = false;
                 var retryAt = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 var failures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                engine.RetryRequested += path => failures.Add(path);
+                engine.RetryRequested += path => { lock (failures) failures.Add(path); };
                 while (!cancellation.IsCancellationRequested)
                 {
                     HashSet<string>? paths = null;
                     Dictionary<string, string>? moves = null;
+                    bool retryVerification;
                     long delay;
                     lock (wake)
                     {
+                        retryVerification = manual;
                         var now = Environment.TickCount64;
                         var nextRetry = retryAt.Count == 0 ? long.MaxValue : retryAt.Values.Min();
                         var nextLocal = changed.Count == 0 ? nextRetry : Math.Min(readyAt, nextRetry);
@@ -228,7 +247,7 @@ public sealed class SyncSession : IAsyncDisposable
                         status = status with { Phase = "Checking for changes" };
                         failures.Clear();
                         var result = await engine.SyncOnceAsync(cancellation.Token, paths, polling?.Token ?? default,
-                            backgroundPoll: polling is not null, renames: moves);
+                            backgroundPoll: polling is not null, renames: moves, retryVerification: retryVerification);
                         var pending = engine.State.ReadPending();
                         lock (wake)
                         {
@@ -262,7 +281,9 @@ public sealed class SyncSession : IAsyncDisposable
                     }
                     catch (Exception error) when (!cancellation.IsCancellationRequested)
                     {
-                        status = new SessionStatus("Connection error", status.LastSync,
+                        if (TransferPolicy.IsDiskFull(error))
+                            Paused = true;
+                        status = new SessionStatus(Paused ? "Paused: insufficient disk space" : "Connection error", status.LastSync,
                             status.Result, Error: error.Message);
                         messages.Enqueue(DateTime.Now.ToString("HH:mm:ss ") + error.Message);
                         while (messages.Count > 200)

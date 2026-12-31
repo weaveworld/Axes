@@ -51,6 +51,10 @@ internal sealed class WebDavServer : IAsyncDisposable
     public string? AdditionalHref { get; set; }
     public string? RequiredAuthorization { get; set; }
     public Action<string>? BeforePut { get; set; }
+    public Func<string, string, string>? TransformUpload { get; set; }
+    public bool ReturnUploadDigest { get; set; }
+    public bool DigestOfAnotherResource { get; set; }
+    public bool WrongUploadDigest { get; set; }
     public Action<string>? DuringGet { get; set; }
     public Func<string, Task>? BeforeListing { get; set; }
     public Action? DuringListing { get; set; }
@@ -253,7 +257,8 @@ internal sealed class WebDavServer : IAsyncDisposable
                 using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
                 var modified = context.Request.Headers.LastModified.ToString();
                 UploadedDate?.Invoke(path, modified, context.Request.Headers["X-OC-Mtime"].ToString());
-                Files[path] = new ServerFile(await reader.ReadToEndAsync())
+                var body = await reader.ReadToEndAsync();
+                Files[path] = new ServerFile(TransformUpload?.Invoke(path, body) ?? body)
                 {
                     Modified = DateTimeOffset.TryParse(modified, out var date) ? date : DefaultModified
                 };
@@ -264,6 +269,17 @@ internal sealed class WebDavServer : IAsyncDisposable
                     return;
                 }
                 context.Response.StatusCode = 201;
+                if (!OmitETags)
+                    context.Response.Headers.ETag = (WeakETags ? "W/" : "") + Files[path].ETag;
+                if (Files[path].Modified is not null)
+                    context.Response.Headers.LastModified = Files[path].Modified!.Value.UtcDateTime.ToString("R");
+                if (ReturnUploadDigest)
+                {
+                    context.Response.Headers.ContentLocation = DigestOfAnotherResource ? "/receipt" : context.Request.Path.Value;
+                    context.Response.Headers["Repr-Digest"] = "sha-256=:" + Convert.ToBase64String(
+                        System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(
+                            WrongUploadDigest ? "other bytes" : Files[path].Content))) + ":";
+                }
                 return;
             }
             if (method == "DELETE")

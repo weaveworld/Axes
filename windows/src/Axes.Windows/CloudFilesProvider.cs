@@ -449,6 +449,8 @@ public sealed class CloudFilesProvider : ICloudFiles, IDisposable
                 SyncState.CheckStorage(stateDirectory);
                 var folder = Directory.CreateDirectory(Path.Combine(stateDirectory, "cloud"));
                 staging = Path.Combine(folder.FullName, Guid.NewGuid() + ".download");
+                using var slot = await remote.Transfers.EnterAsync(cancellation.Token);
+                using var hydration = remote.Transfers.ReserveDisk(staging, fileSize);
                 var downloaded = await remote.DownloadAsync(identity.Path, staging, identity.ETag, cancellation.Token);
                 if (new FileInfo(staging).Length != fileSize || downloaded.ETag is not null &&
                     identity.ETag is not null && downloaded.ETag != identity.ETag)

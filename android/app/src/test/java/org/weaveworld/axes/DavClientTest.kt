@@ -125,7 +125,7 @@ class DavClientTest {
         val file = File.createTempFile("axes", "test").apply { writeText("local") }
         try {
             server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"new\""))
-            assertEquals("\"new\"", client.upload("a #.txt", file, null))
+            assertEquals("\"new\"", client.upload("a #.txt", file, null).etag)
             server.takeRequest().let { assertEquals("*", it.getHeader("If-None-Match")); assertEquals("/dav/a%20%23.txt", it.path) }
             server.enqueue(MockResponse().setResponseCode(204)); client.upload("a", file, "\"base\"")
             assertEquals("\"base\"", server.takeRequest().getHeader("If-Match"))

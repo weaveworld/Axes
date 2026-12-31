@@ -44,8 +44,10 @@
           <StackPanel>
             <DockPanel>
               <TextBlock x:Name="TransferSize" DockPanel.Dock="Right" FontWeight="SemiBold"
-                         VerticalAlignment="Center" Foreground="#165C8B"/>
-              <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"/>
+                         VerticalAlignment="Center" Foreground="#165C8B"
+                         ToolTip="Upload speed totals all active uploads for this server."/>
+              <TextBlock x:Name="Phase" Text="Add a server to get started" FontSize="18" FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             </DockPanel>
             <TextBlock x:Name="TransferPath" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"
                        Visibility="Collapsed" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
@@ -102,6 +104,8 @@
             <TextBlock Text="Files download when opened. Keep important files available locally in Explorer."
                        TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
             <CheckBox x:Name="ConnectionEnabled" Content="Enable synchronization for this server" Margin="0,0,0,12"/>
+            <CheckBox x:Name="VerifyUploads" Content="Verify uploaded contents (server checksum or download)"
+                      Margin="0,0,0,12"/>
             <Expander Header="Exclude files or folders" Margin="0,0,0,12">
               <StackPanel>
                 <TextBlock Text="One relative file path or folder per line." TextWrapping="Wrap"

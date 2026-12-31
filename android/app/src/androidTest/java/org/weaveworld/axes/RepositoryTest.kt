@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -122,6 +123,178 @@ class RepositoryTest {
                 ${modified[path]?.let { "<d:getlastmodified>${dateFormat.format(java.time.Instant.ofEpochMilli(it))}</d:getlastmodified>" }.orEmpty()}
                 </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
         } + "</d:multistatus>")
+
+    @Test fun onlyActiveUploadsCreateSnapshotsAndUseThreeSlots() = runBlocking(Dispatchers.IO) {
+        files["online.txt"] = "online bytes" to "\"online\""
+        repository.refresh(connectionId, "")
+        val online = database.dao().documentAt(connectionId, "online.txt")!!
+        val source = File(context.filesDir, "source").apply { writeText("x".repeat(32 * 1024)) }
+        repeat(12) { repository.importFile(connectionId, "", "queued-$it.txt", source) }
+        assertTrue(database.dao().operations(connectionId).all { it.payload == null && it.source != null })
+        assertTrue(File(context.filesDir, "pending").listFiles()!!.isEmpty())
+        val started = CountDownLatch(3)
+        val release = CountDownLatch(1)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT") { started.countDown(); check(release.await(15, TimeUnit.SECONDS)) }
+                return dispatcher.dispatch(request)
+            }
+        }
+        val syncing = async { repository.sync() }
+        val opening = async {
+            check(started.await(10, TimeUnit.SECONDS))
+            repository.cachedFile(online.id)
+        }
+        try {
+            assertTrue(started.await(10, TimeUnit.SECONDS))
+            assertEquals(3, database.dao().operations(connectionId).count { it.payload != null })
+            assertEquals(3, File(context.filesDir, "pending").listFiles()!!.size)
+            delay(100)
+            assertFalse(requests.contains("GET online.txt"))
+        } finally { release.countDown() }
+        assertTrue(withTimeout(20_000) { syncing.await() })
+        assertEquals("online bytes", withTimeout(20_000) { opening.await() }.readText())
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun snapshotBudgetLeavesSourcesIntactAndResumesExistingPayloads() = runBlocking(Dispatchers.IO) {
+        val defaults = repository.transfers
+        try {
+            repository.configureTransfers(1, defaults.minimumFreeBytes, 4)
+            val source = File(context.filesDir, "source").apply { writeText("data") }
+            repeat(3) { repository.importFile(connectionId, "", "queued-$it.txt", source) }
+            rejectUploads = true
+            assertFalse(repository.sync())
+            val operations = database.dao().operations(connectionId)
+            assertEquals(3, operations.size)
+            assertEquals(1, operations.count { it.payload != null })
+            operations.forEach { assertEquals("data", repository.cachedFile(it.documentId).readText()) }
+            repository = Repository(context, database, CredentialVault(context))
+            rejectUploads = false
+            assertTrue(repository.sync())
+            assertTrue(database.dao().operations(connectionId).isEmpty())
+        } finally { repository.configureTransfers(defaults.maximumTransfers, defaults.minimumFreeBytes, defaults.maximumSnapshotBytes) }
+    }
+
+    @Test fun criticalStorageRetainsQueueAndAllowsCachedReadsWithoutMetadataWrites() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("unsent bytes") }
+        val id = repository.importFile(connectionId, "", "queued.txt", source)
+        val defaults = repository.transfers
+        val operation = database.dao().documentOperations(id).single()
+        val document = database.dao().document(id)!!
+        try {
+            repository.configureTransfers(3, Long.MAX_VALUE, defaults.maximumSnapshotBytes)
+            assertFalse(repository.sync())
+            assertNotNull(repository.storageError.value)
+            assertEquals(operation, database.dao().documentOperations(id).single())
+            assertEquals("unsent bytes", repository.cachedFile(id).readText())
+            assertEquals(document, database.dao().document(id))
+            assertTrue(File(context.filesDir, "pending").listFiles()!!.isEmpty())
+        } finally { repository.configureTransfers(defaults.maximumTransfers, defaults.minimumFreeBytes, defaults.maximumSnapshotBytes) }
+        assertTrue(repository.sync(retryPending = true))
+        assertEquals("unsent bytes", files["queued.txt"]!!.first)
+    }
+
+    @Test fun legacyPayloadsAboveTheNewBudgetArePreservedAndUploaded() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("legacy bytes") }
+        repeat(3) {
+            val id = repository.importFile(connectionId, "", "legacy-$it.txt", source)
+            val operation = database.dao().documentOperations(id).single()
+            val revision = File(android.net.Uri.parse(operation.source).path!!)
+            val payload = File(context.filesDir, "pending/${UUID.randomUUID()}")
+            revision.copyTo(payload); revision.copyTo(File(context.filesDir, "content/$id"))
+            database.dao().put(operation.copy(source = null, payload = payload.name)); revision.delete()
+        }
+        val defaults = repository.transfers
+        try {
+            repository.configureTransfers(3, defaults.minimumFreeBytes, 1)
+            assertEquals(3, File(context.filesDir, "pending").listFiles()!!.size)
+            assertTrue(repository.sync())
+            assertTrue(database.dao().operations(connectionId).isEmpty())
+            repeat(3) { assertEquals("legacy bytes", files["legacy-$it.txt"]!!.first) }
+        } finally { repository.configureTransfers(defaults.maximumTransfers, defaults.minimumFreeBytes, defaults.maximumSnapshotBytes) }
+    }
+
+    @Test fun supersededPendingSourceIsRetainedBeforeUploadingTheNewRevision() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("older unsent bytes") }
+        val id = repository.importFile(connectionId, "", "note.txt", source)
+        val edit = repository.beginEdit(id, false)
+        edit.file.writeText("newer bytes"); repository.finishEdit(edit)
+        assertTrue(File(context.filesDir, "recovery").walkTopDown().any { it.isFile && it.readText() == "older unsent bytes" })
+        assertTrue(repository.sync())
+        assertEquals("newer bytes", files["note.txt"]!!.first)
+    }
+
+    @Test fun fullUploadVerificationCanBeDisabledForAConnection() = runBlocking(Dispatchers.IO) {
+        val source = File(context.filesDir, "source").apply { writeText("normal bytes") }
+        repository.setUploadVerification(connectionId, false)
+        repository.importFile(connectionId, "", "normal.txt", source)
+        assertTrue(repository.sync())
+        assertFalse(requests.contains("GET normal.txt"))
+        assertEquals("normal bytes", files["normal.txt"]!!.first)
+    }
+
+    @Test fun alteredServerBytesStopAutomaticRetriesAndRetainTheOriginalSource() = runBlocking(Dispatchers.IO) {
+        val original = "{ \"a\": 1 }"
+        val source = File(context.filesDir, "source").apply { writeText(original) }
+        val id = repository.importFile(connectionId, "", "document.json", source)
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "PUT") {
+                    val body = request.body.readUtf8(); request.body.writeUtf8(body.replace(" ", ""))
+                }
+                return dispatcher.dispatch(request)
+            }
+        }
+        assertFalse(repository.sync())
+        val operation = database.dao().documentOperations(id).single()
+        assertEquals("UPLOAD_VERIFY", operation.kind)
+        assertEquals(original, File(context.filesDir, "pending/${operation.payload}").readText())
+        assertEquals(original, repository.cachedFile(id).readText())
+        val before = requests.count { it.startsWith("PUT ") }
+        assertFalse(repository.sync())
+        assertEquals(before, requests.count { it.startsWith("PUT ") })
+        assertTrue(database.dao().documents(connectionId).none { it.path.contains("conflict") })
+        server.dispatcher = dispatcher
+        files["document.json"] = original to "\"restored\""
+        assertTrue(repository.sync(retryPending = true))
+        assertTrue(database.dao().operations(connectionId).isEmpty())
+    }
+
+    @Test fun serverDigestAvoidsReadbackOnlyWhenItDescribesTheUploadedResource() = runBlocking(Dispatchers.IO) {
+        val dispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = dispatcher.dispatch(request)
+                if (request.method == "PUT") {
+                    val path = request.requestUrl!!.pathSegments.joinToString("/")
+                    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(files[path]!!.first.toByteArray())
+                    response.setHeader("Content-Location", server.url(if (path == "digest-0.txt") path else "receipt"))
+                        .setHeader("Repr-Digest", "sha-256=:${java.util.Base64.getEncoder().encodeToString(hash)}:")
+                }
+                return response
+            }
+        }
+        val source = File(context.filesDir, "source").apply { writeText("stored bytes") }
+        repeat(2) { index ->
+            repository.importFile(connectionId, "", "digest-$index.txt", source)
+            assertTrue(repository.sync())
+            assertEquals(index != 0, requests.contains("GET digest-$index.txt"))
+        }
+    }
+
+    @Test fun freeFileSyncControlFilesInListingsAreIgnored() = runBlocking(Dispatchers.IO) {
+        files["sync.ffs_db"] = "leave alone" to "\"control\""
+        files["real.txt"] = "real file" to "\"real\""
+        repository.refresh(connectionId, "")
+        assertNull(database.dao().documentAt(connectionId, "sync.ffs_db"))
+        assertNotNull(database.dao().documentAt(connectionId, "real.txt"))
+        assertTrue(repository.sync())
+        assertEquals("leave alone", files["sync.ffs_db"]!!.first)
+        assertFalse(requests.contains("DELETE sync.ffs_db"))
+    }
 
     @Test fun uploadDateSurvivesPendingQueueAndRestart() = runBlocking(Dispatchers.IO) {
         val date = java.time.Instant.parse("2001-02-03T04:05:06.789Z").toEpochMilli()
@@ -485,7 +658,15 @@ class RepositoryTest {
     @Test fun damagedPayloadRecoversOnlyFromVerifiedCache() = runBlocking(Dispatchers.IO) {
         val source = File(context.filesDir, "source").apply { writeText("latest edit") }
         val id = repository.importFile(connectionId, "", "note", source)
-        val operation = database.dao().operations(connectionId).single()
+        val deferred = database.dao().operations(connectionId).single()
+        val revision = File(android.net.Uri.parse(deferred.source).path!!)
+        val legacyPayload = File(context.filesDir, "pending/${UUID.randomUUID()}")
+        revision.copyTo(legacyPayload)
+        revision.copyTo(File(context.filesDir, "content/$id"))
+        val operation = deferred.copy(payload = legacyPayload.name, source = null)
+        database.dao().put(operation)
+        revision.delete()
+        repository = Repository(context, database, CredentialVault(context))
         File(context.filesDir, "pending/${operation.payload}").writeText("damaged")
         val cache = File(context.filesDir, "content/$id")
         cache.writeText("also damaged")
@@ -516,7 +697,8 @@ class RepositoryTest {
         assertFalse(File(context.filesDir, "content/$id").exists())
         assertFalse(File(context.filesDir, "content/$pending").exists())
         assertEquals(operation, database.dao().documentOperations(pending).single())
-        assertTrue(File(context.filesDir, "pending/${operation.payload}").exists())
+        assertNull(operation.payload)
+        assertTrue(File(android.net.Uri.parse(operation.source).path!!).exists())
         var uri = repository.offline.sharedUri(id)!!
         assertTrue(android.provider.DocumentsContract.getDocumentId(uri).endsWith("/movie.mp4"))
         repository = Repository(context, database, CredentialVault(context))
